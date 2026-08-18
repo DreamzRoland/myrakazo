@@ -47,7 +47,8 @@ export class ScriptedAgentRuntime implements AgentRuntime {
           yield { type: "progress", text: "working…" };
           yield { type: "text", text: turn.assistant };
         }
-        for (const call of turn.toolCalls ?? []) {
+        for (const [callIndex, call] of (turn.toolCalls ?? []).entries()) {
+          const executionId = `${request.runId}:${call.name}:${callIndex}`;
           if (call.name === "run_subagent") {
             const agentId = `${request.runId}:subagent`;
             const name = String(call.args.name ?? "helper");
@@ -64,7 +65,7 @@ export class ScriptedAgentRuntime implements AgentRuntime {
               type: "tool",
               name: call.name,
               args: call.args,
-              executionId: `${request.runId}:${call.name}`,
+              executionId,
             };
             yield {
               type: "subagent",
@@ -80,7 +81,7 @@ export class ScriptedAgentRuntime implements AgentRuntime {
             type: "tool",
             name: call.name,
             args: call.args,
-            executionId: `${request.runId}:${call.name}`,
+            executionId,
           };
         }
         if (turn.ask) {
