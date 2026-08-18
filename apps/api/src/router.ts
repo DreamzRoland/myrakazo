@@ -1,0 +1,2069 @@
+import { createHash, randomUUID } from "node:crypto";
+import { implement, ORPCError } from "@orpc/server";
+import {
+  type AdapterContext,
+  type AgentHomeStore,
+  computerControlExpireJobKey,
+  type JobPublisher,
+  type MemoryStore,
+  routineJobKey,
+  routineWakeupJob,
+  runContinueJob,
+  type SandboxProvider,
+} from "@rakazo/adapter-kit";
+import {
+  acquireComputerExecutionLease,
+  archiveBot,
+  type ComposioConnector,
+  ComputerBusyError,
+  type ComputerExecutionLease,
+  checkpointAndRecordComputerWorkspace,
+  destroyBot,
+  displayBotWorkspacePath,
+  type EncryptedSecretStore,
+  expireComputerControl,
+  hasActiveComputerControl,
+  assertSkillName,
+  customProvidersFromSettingsRow,
+  findCustomProvider,
+  removeBotSkill,
+  writeBotSkill,
+  isReservedProviderId,
+  parseCustomProvidersJson,
+  probeCustomModel,
+  listPiCatalog,
+  type PiOAuthLogins,
+  provisionComputer,
+  releaseComputerExecutionLease,
+  resolveBotWorkspacePath,
+  sanitizeComposioError,
+  savePushToken,
+  scheduleComputerControlExpiry,
+  scheduleComputerSleep,
+  scriptedCatalogEntry,
+  parseModelSecret,
+  serializeModelSecret,
+  takeoverLeaseMs,
+  toComputerRef,
+  touchRunningComputer,
+} from "@rakazo/adapters";
+import type { Auth } from "@rakazo/auth";
+import {
+  type Actor,
+  appContract,
+  type ComputerStatus,
+  type Me,
+  type ThreadSnapshot,
+} from "@rakazo/contracts";
+import { ACTIVE_RUN_STATUSES, nextCronDate, projectMessages } from "@rakazo/core";
+import {
+  createRepos,
+  createThreadMessage,
+  IsolationError,
+  type Prisma,
+  type PrismaClient,
+  parseComputerMode,
+  type ThreadEvents,
+} from "@rakazo/db";
+import { addScreenProxyCapability } from "./screen-proxy.js";
+import { loadAllMessages, loadMessagePage } from "./thread-message-pages.js";
+
+const MAX_COMPUTER_TEXT_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+const THREAD_MESSAGE_PAGE_SIZE = 100;
+const EXPORT_MESSAGE_PAGE_SIZE = 500;
+
+function safeUploadName(name: string): string {
+  const base = name.replace(/\\/g, "/").split("/").pop()?.trim() || "file";
+  const cleaned = base.replace(/[^\w.\u4e00-\u9fff-]+/g, "_").replace(/^\.+/, "").slice(0, 180);
+  return cleaned || "file";
+}
+
+function computerContext(actor: Actor, botId: string, operationId: string): AdapterContext {
+  return {
+    operationId,
+    traceId: operationId,
+    workspaceId: actor.workspaceId,
+    userId: actor.userId,
+    botId,
+    signal: new AbortController().signal,
+  };
+}
+
+export interface RouterDeps {
+  prisma: PrismaClient;
+  events: ThreadEvents;
+  auth: Auth;
+  jobs: JobPublisher;
+  sandbox: SandboxProvider;
+  memory: MemoryStore;
+  home: AgentHomeStore;
+  secrets: EncryptedSecretStore;
+  oauthLogins: PiOAuthLogins;
+  composio?: ComposioConnector;
+  dataDir: string;
+  env: {
+    defaultProvider: string;
+    defaultModel: string;
+    openRouterKey?: string;
+    webOrigin: string;
+    screenProxySecret: string;
+    sandboxProvider: string;
+  };
+}
+
+export function createRouter(deps: RouterDeps) {
+  const os = implement(appContract).$context<{ actor: Actor | null; signal?: AbortSignal }>();
+  const repos = createRepos(deps.prisma);
+
+  const authed = os.use(async ({ context, next }) => {
+    if (!context.actor) throw new ORPCError("UNAUTHORIZED");
+    return next({ context: { actor: context.actor } });
+  });
+
+  return os.router({
+    health: os.health.handler(async () => {
+      const settings = await deps.prisma.deploymentSettings.findUnique({
+        where: { id: "default" },
+      });
+      return {
+        ok: true as const,
+        version: "0.1.0",
+        signupsEnabled: settings?.signupsEnabled ?? true,
+      };
+    }),
+    me: authed.me.handler(async ({ context }): Promise<Me> => {
+      const actor = context.actor;
+      const user = await deps.prisma.user.findUniqueOrThrow({ where: { id: actor.userId } });
+      const cred = await deps.prisma.userModelCredential.findFirst({
+        where: { userId: actor.userId, isDefault: true },
+      });
+      const settings = await deps.prisma.deploymentSettings.findUnique({
+        where: { id: "default" },
+      });
+      const customProviders = parseCustomProvidersJson(settings?.customProvidersJson ?? null);
+      const hasCustomReady = customProviders.some((provider) => Boolean(provider.apiKey));
+      const hasDeployment = Boolean(
+        settings?.deploymentModelCredentialCipher ||
+          deps.env.openRouterKey ||
+          (settings?.defaultModelProvider && settings?.defaultModelId && hasCustomReady) ||
+          hasCustomReady,
+      );
+      return {
+        userId: actor.userId,
+        email: user.email,
+        name: user.name,
+        workspaceId: actor.workspaceId,
+        isDeploymentOwner: actor.isDeploymentOwner,
+        needsModel: !cred && !hasDeployment,
+        defaultProvider:
+          cred?.provider ?? settings?.defaultModelProvider ?? deps.env.defaultProvider,
+        defaultModel: cred?.defaultModel ?? settings?.defaultModelId ?? deps.env.defaultModel,
+        computerHost: computerHostFor(settings?.computerHost, deps.env.sandboxProvider),
+        canChooseHostComputer: actor.isDeploymentOwner && deps.env.sandboxProvider === "docker",
+      };
+    }),
+    deployment: {
+      get: authed.deployment.get.handler(async ({ context }) => {
+        if (!context.actor.isDeploymentOwner) throw new ORPCError("FORBIDDEN");
+        return deploymentDto(deps.prisma, deps.env.sandboxProvider);
+      }),
+      update: authed.deployment.update.handler(async ({ context, input }) => {
+        if (!context.actor.isDeploymentOwner) throw new ORPCError("FORBIDDEN");
+        if (input.computerHost === "this-mac" && deps.env.sandboxProvider !== "docker") {
+          throw new ORPCError("BAD_REQUEST", {
+            message:
+              "This Mac mode is only available when SANDBOX_PROVIDER=docker on a personal local app.",
+          });
+        }
+        let customProvidersFields: Record<string, string | null> = {};
+        if (input.customProviders !== undefined) {
+          const reserved = new Set(listPiCatalog([]).map((entry) => entry.provider));
+          const ids = new Set<string>();
+          for (const provider of input.customProviders) {
+            if (ids.has(provider.id)) {
+              throw new ORPCError("BAD_REQUEST", { message: `Duplicate provider id ${provider.id}` });
+            }
+            ids.add(provider.id);
+            if (isReservedProviderId(provider.id, [...reserved])) {
+              throw new ORPCError("BAD_REQUEST", {
+                message: `Provider id ${provider.id} collides with a built-in provider`,
+              });
+            }
+          }
+          const previous = parseCustomProvidersJson(
+            (await deps.prisma.deploymentSettings.findUnique({ where: { id: "default" } }))
+              ?.customProvidersJson ?? null,
+          );
+          const merged = input.customProviders.map((provider) => {
+            const prev = previous.find((entry) => entry.id === provider.id);
+            const apiKey = provider.apiKey?.trim() || prev?.apiKey;
+            return {
+              id: provider.id,
+              baseUrl: provider.baseUrl,
+              displayName: provider.displayName,
+              models: provider.models,
+              apiFormat: provider.apiFormat,
+              vision: provider.vision,
+              reasoning: provider.reasoning,
+              contextWindow: provider.contextWindow,
+              maxTokens: provider.maxTokens,
+              ...(apiKey ? { apiKey } : {}),
+            };
+          });
+          customProvidersFields = { customProvidersJson: JSON.stringify(merged) };
+        }
+        await deps.prisma.deploymentSettings.upsert({
+          where: { id: "default" },
+          create: {
+            id: "default",
+            ownerUserId: context.actor.userId,
+            signupsEnabled: input.signupsEnabled ?? true,
+            signupAllowlist: (input.signupAllowlist ?? []).join(","),
+            computerHost: input.computerHost ?? undefined,
+            defaultModelProvider: input.defaultProvider ?? undefined,
+            defaultModelId: input.defaultModel ?? undefined,
+            ...customProvidersFields,
+          },
+          update: {
+            ...(input.signupsEnabled === undefined ? {} : { signupsEnabled: input.signupsEnabled }),
+            ...(input.signupAllowlist === undefined
+              ? {}
+              : { signupAllowlist: input.signupAllowlist.join(",") }),
+            ...(input.computerHost === undefined ? {} : { computerHost: input.computerHost }),
+            ...(input.defaultProvider === undefined
+              ? {}
+              : { defaultModelProvider: input.defaultProvider }),
+            ...(input.defaultModel === undefined ? {} : { defaultModelId: input.defaultModel }),
+            ...customProvidersFields,
+          },
+        });
+        return deploymentDto(deps.prisma, deps.env.sandboxProvider);
+      }),
+    },
+    models: {
+      list: authed.models.list.handler(async ({ context, input }) => {
+        const settings = await deps.prisma.deploymentSettings.findUnique({ where: { id: "default" } });
+        const custom = parseCustomProvidersJson(settings?.customProvidersJson ?? null);
+        const catalog = [...listPiCatalog(customProvidersFromSettingsRow(settings)), scriptedCatalogEntry];
+        if (!input?.configuredOnly) return catalog;
+        const allowed = new Set(custom.map((provider) => provider.id));
+        const creds = await deps.prisma.userModelCredential.findMany({
+          where: { userId: context.actor.userId, workspaceId: context.actor.workspaceId },
+          select: { provider: true },
+        });
+        for (const cred of creds) allowed.add(cred.provider);
+        return catalog.filter((entry) => allowed.has(entry.provider));
+      }),
+      credentials: authed.models.credentials.handler(async ({ context }) => {
+        const rows = await deps.prisma.userModelCredential.findMany({
+          where: { userId: context.actor.userId, workspaceId: context.actor.workspaceId },
+        });
+        return rows.map((row) => ({
+          id: row.id,
+          provider: row.provider,
+          label: row.label,
+          hasKey: true,
+          isDefault: row.isDefault,
+          defaultModel: row.defaultModel ?? null,
+        }));
+      }),
+      connect: authed.models.connect.handler(async ({ context, input }) => {
+        return persistModelCredential(deps, context.actor, {
+          provider: input.provider,
+          plaintext: input.apiKey,
+          label: input.label,
+          modelId: input.modelId,
+        });
+      }),
+      beginOAuth: authed.models.beginOAuth.handler(async ({ context, input }) => {
+        return deps.oauthLogins.begin({
+          userId: context.actor.userId,
+          workspaceId: context.actor.workspaceId,
+          provider: input.provider,
+          modelId: input.modelId,
+          label: input.label,
+        });
+      }),
+      completeOAuth: authed.models.completeOAuth.handler(async ({ context, input }) => {
+        const result = await deps.oauthLogins.complete(input.loginId, {
+          userId: context.actor.userId,
+          workspaceId: context.actor.workspaceId,
+        });
+        if (result.status !== "connected") return result;
+        const credential = await persistModelCredential(deps, context.actor, {
+          provider: result.provider,
+          plaintext: serializeModelSecret({ kind: "oauth", credential: result.credential }),
+          label: result.label ?? "ChatGPT Plus/Pro",
+          modelId: result.modelId,
+        });
+        deps.oauthLogins.consume(input.loginId);
+        return { status: "connected" as const, credential };
+      }),
+      setDefault: authed.models.setDefault.handler(async ({ context, input }) => {
+        await deps.prisma.userModelCredential.updateMany({
+          where: { userId: context.actor.userId, workspaceId: context.actor.workspaceId },
+          data: { isDefault: false },
+        });
+        await deps.prisma.userModelCredential.updateMany({
+          where: {
+            userId: context.actor.userId,
+            workspaceId: context.actor.workspaceId,
+            provider: input.provider,
+          },
+          data: { defaultModel: input.modelId, isDefault: true },
+        });
+        return { ok: true as const };
+      }),
+      remove: authed.models.remove.handler(async ({ context, input }) => {
+        const row = await deps.prisma.userModelCredential.findFirst({
+          where: {
+            id: input.credentialId,
+            userId: context.actor.userId,
+            workspaceId: context.actor.workspaceId,
+          },
+        });
+        if (!row) throw new ORPCError("NOT_FOUND");
+        await deps.prisma.userModelCredential.delete({ where: { id: row.id } });
+        await deps.prisma.secret.deleteMany({
+          where: { id: row.secretId, userId: context.actor.userId },
+        });
+        if (row.isDefault) {
+          const next = await deps.prisma.userModelCredential.findFirst({
+            where: { userId: context.actor.userId, workspaceId: context.actor.workspaceId },
+            orderBy: { createdAt: "desc" },
+          });
+          if (next) {
+            await deps.prisma.userModelCredential.update({
+              where: { id: next.id },
+              data: { isDefault: true },
+            });
+          }
+        }
+        return { ok: true as const };
+      }),
+      test: authed.models.test.handler(async ({ context, input }) => {
+        const settings = await deps.prisma.deploymentSettings.findUnique({ where: { id: "default" } });
+        const custom = findCustomProvider(
+          parseCustomProvidersJson(settings?.customProvidersJson ?? null),
+          input.provider,
+        );
+        if (custom) {
+          const envName = `CUSTOM_LLM_${custom.id.toUpperCase().replace(/-/g, "_")}_API_KEY`;
+          const apiKey =
+            input.apiKey?.trim() ||
+            custom.apiKey ||
+            process.env[envName] ||
+            process.env.CUSTOM_LLM_API_KEY;
+          if (!apiKey) {
+            return { ok: false, latencyMs: 0, message: "未配置 API key（服务商密钥或环境变量）" };
+          }
+          return probeCustomModel({
+            baseUrl: custom.baseUrl,
+            apiFormat: custom.apiFormat,
+            modelId: input.modelId,
+            apiKey,
+          });
+        }
+        const cred = await deps.prisma.userModelCredential.findFirst({
+          where: {
+            userId: context.actor.userId,
+            workspaceId: context.actor.workspaceId,
+            provider: input.provider,
+          },
+        });
+        let apiKey = input.apiKey?.trim() || deps.env.openRouterKey;
+        if (cred && deps.secrets) {
+          const row = await deps.prisma.secret.findUnique({ where: { id: cred.secretId } });
+          if (row) {
+            const parsed = parseModelSecret(deps.secrets.load(row.ciphertext));
+            if (parsed.kind === "api_key") apiKey = parsed.key;
+          }
+        }
+        if (!apiKey) {
+          return { ok: false, latencyMs: 0, message: "未找到该服务商的 API key" };
+        }
+        return probeCustomModel({
+          baseUrl:
+            input.provider === "anthropic"
+              ? "https://api.anthropic.com/v1"
+              : input.provider === "openai"
+                ? "https://api.openai.com/v1"
+                : "https://openrouter.ai/api/v1",
+          apiFormat: input.provider === "anthropic" ? "anthropic-messages" : "openai-completions",
+          modelId: input.modelId,
+          apiKey,
+        });
+      }),
+    },
+    bots: {
+      list: authed.bots.list.handler(async ({ context }) => repos.listBots(context.actor)),
+      listArchived: authed.bots.listArchived.handler(async ({ context }) =>
+        repos.listBots(context.actor, { archived: true }),
+      ),
+      get: authed.bots.get.handler(async ({ context, input }) => {
+        const found = (await repos.listBots(context.actor)).find((bot) => bot.id === input.botId);
+        if (!found) throw new IsolationError();
+        return found;
+      }),
+      create: authed.bots.create.handler(async ({ context, input }) =>
+        repos.createBot(context.actor, input),
+      ),
+      duplicate: authed.bots.duplicate.handler(async ({ context, input }) => {
+        const source = await repos.getBot(context.actor, input.botId);
+        return repos.createBot(context.actor, {
+          name: duplicateBotName(source.name),
+          title: source.title,
+          description: source.description,
+          instructions: source.instructions,
+          notifyOnFinish: source.notifyOnFinish,
+          color: source.color,
+          computerMode: source.computer?.scope === "dedicated" ? "dedicated" : "team",
+          modelProvider: source.modelProvider ?? undefined,
+          modelId: source.modelId ?? undefined,
+        });
+      }),
+      update: authed.bots.update.handler(async ({ context, input }) => {
+        await repos.getBot(context.actor, input.botId);
+        await deps.prisma.bot.update({
+          where: { id: input.botId },
+          data: {
+            name: input.name,
+            title: input.title,
+            description: input.description,
+            instructions: input.instructions,
+            notifyOnFinish: input.notifyOnFinish,
+            color: input.color,
+            pinned: input.pinned,
+            ...(input.modelProvider === undefined ? {} : { modelProvider: input.modelProvider }),
+            ...(input.modelId === undefined ? {} : { modelId: input.modelId }),
+          },
+        });
+        const bots = await repos.listBots(context.actor);
+        const bot = bots.find((b) => b.id === input.botId);
+        if (!bot) throw new IsolationError();
+        return bot;
+      }),
+      setComputer: authed.bots.setComputer.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId);
+        if (!bot.computer) throw new IsolationError();
+        const currentMode = bot.computer.scope === "dedicated" ? "dedicated" : "team";
+        if (currentMode === input.mode) {
+          return repos.setBotComputer(context.actor, bot.id, input.mode);
+        }
+        const claimed = await deps.prisma.bot.updateMany({
+          where: { id: bot.id, computerSwitching: false },
+          data: { computerSwitching: true },
+        });
+        if (claimed.count !== 1) throw new ORPCError("CONFLICT");
+        try {
+          const active = await deps.prisma.run.findFirst({
+            where: { botId: bot.id, status: { in: [...ACTIVE_RUN_STATUSES] } },
+            select: { id: true },
+          });
+          if (active) {
+            throw new ORPCError("BAD_REQUEST", { message: "Stop the bot first" });
+          }
+          if (bot.computer.controlBotId === bot.id && hasActiveComputerControl(bot.computer)) {
+            throw new ORPCError("BAD_REQUEST", { message: "Release the computer first" });
+          }
+          if (bot.computer.scope === "dedicated" && bot.computer.providerRef) {
+            const ctx = computerContext(context.actor, bot.id, "computer.switch");
+            const ref = toComputerRef(bot.computer);
+            if (bot.computer.state === "running") {
+              await checkpointAndRecordComputerWorkspace(deps, bot.computer, ref, ctx);
+              await deps.sandbox.stop(ref, ctx);
+            }
+            await deps.prisma.computer.update({
+              where: { id: bot.computer.id },
+              data: {
+                state: "stopped",
+                controlHolder: "none",
+                controlLeaseId: null,
+                controlLeaseExpiresAt: null,
+                controlBotId: null,
+                executionRunId: null,
+                executionBotId: null,
+                executionLeaseExpiresAt: null,
+              },
+            });
+          }
+          return await repos.setBotComputer(context.actor, bot.id, input.mode);
+        } finally {
+          await deps.prisma.bot.updateMany({
+            where: { id: bot.id },
+            data: { computerSwitching: false },
+          });
+        }
+      }),
+      archive: authed.bots.archive.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId, { includeArchived: true });
+        await archiveBot(
+          {
+            prisma: deps.prisma,
+            sandbox: deps.sandbox,
+            home: deps.home,
+            jobs: deps.jobs,
+            dataDir: deps.dataDir,
+          },
+          bot,
+          computerContext(context.actor, bot.id, "archive"),
+        );
+        return { ok: true as const };
+      }),
+      restore: authed.bots.restore.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId, { includeArchived: true });
+        if (!bot.archivedAt) return { ok: true as const };
+        await deps.prisma.bot.update({ where: { id: bot.id }, data: { archivedAt: null } });
+        return { ok: true as const };
+      }),
+      remove: authed.bots.remove.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId, { includeArchived: true });
+        await destroyBot(
+          {
+            prisma: deps.prisma,
+            sandbox: deps.sandbox,
+            home: deps.home,
+            jobs: deps.jobs,
+            dataDir: deps.dataDir,
+          },
+          bot,
+          {
+            operationId: "destroy",
+            traceId: "destroy",
+            workspaceId: context.actor.workspaceId,
+            userId: context.actor.userId,
+            signal: new AbortController().signal,
+          },
+          { deleteMemories: input.deleteMemories },
+        );
+        return { ok: true as const };
+      }),
+    },
+    threads: {
+      get: authed.threads.get.handler(async ({ context, input }) =>
+        snapshot(deps, context.actor, input.botId),
+      ),
+      messages: authed.threads.messages.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId);
+        if (!bot.thread) throw new IsolationError();
+        return loadMessagePage(deps.prisma, bot.thread.id, input.before, THREAD_MESSAGE_PAGE_SIZE);
+      }),
+      subscribe: authed.threads.subscribe.handler(async function* ({ context, input }) {
+        const bot = await repos.getBot(context.actor, input.botId);
+        if (!bot.thread) throw new IsolationError();
+        for await (const event of deps.events.follow(bot.thread.id, input.cursor, context.signal)) {
+          yield event;
+        }
+      }),
+      send: authed.threads.send.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId);
+        if (!bot.thread) throw new IsolationError();
+        if (input.clientNonce) {
+          const dup = await deps.prisma.run.findFirst({
+            where: { workspaceId: context.actor.workspaceId, clientNonce: input.clientNonce },
+          });
+          if (dup) return { taskId: dup.taskId, runId: dup.id, seq: 0 };
+        }
+        const message = await createThreadMessage(deps.prisma, {
+          threadId: bot.thread.id,
+          role: "user",
+          blocks: [{ kind: "text", text: input.text }],
+        });
+        await deps.events.append({
+          workspaceId: context.actor.workspaceId,
+          threadId: bot.thread.id,
+          botId: bot.id,
+          type: "thread.message.created",
+          payload: {
+            messageId: message.id,
+            role: "user",
+            blocks: [{ kind: "text", text: input.text }],
+          },
+        });
+        const task = await deps.prisma.task.create({
+          data: {
+            workspaceId: context.actor.workspaceId,
+            botId: bot.id,
+            threadId: bot.thread.id,
+            userId: context.actor.userId,
+            prompt: input.text,
+            status: "queued",
+          },
+        });
+        const run = await deps.prisma.run.create({
+          data: {
+            workspaceId: context.actor.workspaceId,
+            botId: bot.id,
+            threadId: bot.thread.id,
+            taskId: task.id,
+            userId: context.actor.userId,
+            status: "queued",
+            trigger: "user",
+            clientNonce: input.clientNonce,
+          },
+        });
+        await deps.prisma.run.updateMany({
+          where: {
+            botId: bot.id,
+            status: "queued",
+            id: { not: run.id },
+          },
+          data: { status: "cancelled", completedAt: new Date() },
+        });
+        await deps.jobs.enqueue(runContinueJob(run.id));
+        return { taskId: task.id, runId: run.id, seq: message.seq };
+      }),
+      stop: authed.threads.stop.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId);
+        const activeRuns = await deps.prisma.run.findMany({
+          where: {
+            botId: bot.id,
+            status: { in: [...ACTIVE_RUN_STATUSES] },
+          },
+          select: { id: true, status: true },
+        });
+        await deps.prisma.run.updateMany({
+          where: {
+            botId: bot.id,
+            status: { in: [...ACTIVE_RUN_STATUSES] },
+          },
+          data: { status: "cancelled", completedAt: new Date() },
+        });
+        const pausedRunIds = activeRuns
+          .filter((run) => run.status === "waiting_takeover")
+          .map((run) => run.id);
+        if (pausedRunIds.length) {
+          await deps.prisma.computer.updateMany({
+            where: { executionRunId: { in: pausedRunIds } },
+            data: {
+              executionRunId: null,
+              executionBotId: null,
+              executionLeaseExpiresAt: null,
+            },
+          });
+        }
+        await deps.prisma.event.deleteMany({
+          where: {
+            type: "thread.progress",
+            runId: { in: activeRuns.map((run) => run.id) },
+          },
+        });
+        return { ok: true as const };
+      }),
+      followUp: authed.threads.followUp.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId);
+        if (!bot.thread) throw new IsolationError();
+        const message = await createThreadMessage(deps.prisma, {
+          threadId: bot.thread.id,
+          role: "user",
+          blocks: [{ kind: "text", text: input.text }],
+        });
+        await deps.events.append({
+          workspaceId: context.actor.workspaceId,
+          threadId: bot.thread.id,
+          botId: bot.id,
+          type: "thread.message.created",
+          payload: {
+            messageId: message.id,
+            role: "user",
+            blocks: [{ kind: "text", text: input.text }],
+          },
+        });
+        const active = await deps.prisma.run.findFirst({
+          where: { botId: bot.id, status: { in: ["running", "queued", "leased"] } },
+        });
+        if (active) return { ok: true as const };
+        const task = await deps.prisma.task.create({
+          data: {
+            workspaceId: context.actor.workspaceId,
+            botId: bot.id,
+            threadId: bot.thread.id,
+            userId: context.actor.userId,
+            prompt: input.text,
+            status: "queued",
+          },
+        });
+        const run = await deps.prisma.run.create({
+          data: {
+            workspaceId: context.actor.workspaceId,
+            botId: bot.id,
+            threadId: bot.thread.id,
+            taskId: task.id,
+            userId: context.actor.userId,
+            status: "queued",
+            trigger: "follow_up",
+          },
+        });
+        await deps.jobs.enqueue(runContinueJob(run.id));
+        return { ok: true as const };
+      }),
+      answer: authed.threads.answer.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId);
+        if (!bot.thread) throw new IsolationError();
+        const answered = await deps.events.answerRunInput({
+          workspaceId: context.actor.workspaceId,
+          threadId: bot.thread.id,
+          botId: bot.id,
+          runId: input.runId,
+          messageId: input.messageId,
+          answer: input.answer,
+        });
+        if (!answered) {
+          throw new ORPCError("CONFLICT", {
+            message: "This prompt is no longer awaiting an answer",
+          });
+        }
+        await deps.jobs.enqueue(runContinueJob(input.runId));
+        return { ok: true as const };
+      }),
+      markRead: authed.threads.markRead.handler(async ({ context, input }) => {
+        await setThreadUnread(deps.prisma, context.actor, input.botId, false);
+        return { ok: true as const };
+      }),
+      markUnread: authed.threads.markUnread.handler(async ({ context, input }) => {
+        await setThreadUnread(deps.prisma, context.actor, input.botId, true);
+        return { ok: true as const };
+      }),
+    },
+    computer: {
+      status: authed.computer.status.handler(async ({ context, input }) =>
+        computerStatus(deps, context.actor, input.botId),
+      ),
+      boot: authed.computer.boot.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId);
+        if (!bot.computer) throw new IsolationError();
+        if (bot.computer.state === "running" && bot.computer.providerRef) {
+          scheduleComputerSleep(deps.jobs, bot.computer.id);
+          return computerStatus(deps, context.actor, input.botId);
+        }
+        const ctx = computerContext(context.actor, bot.id, "boot");
+        const manualRunId = `boot:${randomUUID()}`;
+        let lease: ComputerExecutionLease | null;
+        try {
+          lease = await acquireComputerExecutionLease(deps.prisma, {
+            computerId: bot.computer.id,
+            runId: manualRunId,
+            botId: bot.id,
+          });
+        } catch (error) {
+          if (error instanceof ComputerBusyError) {
+            throw new ORPCError("CONFLICT", { message: "Computer is busy" });
+          }
+          throw error;
+        }
+        try {
+          await provisionComputer(deps, bot.computer.id, ctx);
+          scheduleComputerSleep(deps.jobs, bot.computer.id);
+        } finally {
+          await releaseComputerExecutionLease(deps.prisma, lease);
+        }
+        return computerStatus(deps, context.actor, input.botId);
+      }),
+      stop: authed.computer.stop.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId);
+        if (!bot.computer) throw new IsolationError();
+        assertComputerAvailableToBot(bot.computer, bot.id);
+        if (bot.computer?.providerRef) {
+          const ctx = computerContext(context.actor, bot.id, "stop");
+          const ref = toComputerRef(bot.computer);
+          await checkpointAndRecordComputerWorkspace(deps, bot.computer, ref, ctx);
+          await deps.sandbox.stop(ref, ctx);
+        }
+        await deps.prisma.computer.update({
+          where: { id: bot.computer.id },
+          data: {
+            state: "stopped",
+            controlHolder: "none",
+            controlLeaseId: null,
+            controlLeaseExpiresAt: null,
+            controlBotId: null,
+          },
+        });
+        await deps.jobs.cancel(computerControlExpireJobKey(bot.computer.id));
+        return computerStatus(deps, context.actor, input.botId);
+      }),
+      takeover: authed.computer.takeover.handler(async ({ context, input }) => {
+        let bot = await repos.getBot(context.actor, input.botId);
+        if (!bot.computer?.providerRef || bot.computer.state !== "running") {
+          throw new ORPCError("BAD_REQUEST", { message: "computer must be running" });
+        }
+        assertComputerAvailableToBot(bot.computer, bot.id);
+        if (hasActiveComputerControl(bot.computer)) {
+          await scheduleComputerControlExpiry(
+            deps.jobs,
+            bot.computer.id,
+            bot.computer.controlLeaseId!,
+            bot.computer.controlLeaseExpiresAt!,
+          );
+          return {
+            leaseId: bot.computer.controlLeaseId!,
+            expiresAt: bot.computer.controlLeaseExpiresAt!.toISOString(),
+          };
+        }
+        if (bot.computer.controlLeaseId) {
+          await expireComputerControl(deps, bot.computer.id, bot.computer.controlLeaseId);
+          bot = await repos.getBot(context.actor, input.botId);
+        }
+        if (!bot.computer) throw new IsolationError();
+        assertComputerAvailableToBot(bot.computer, bot.id);
+
+        const executionRunId = bot.computer.executionRunId;
+        const executionFence = bot.computer.executionFence;
+        const executionLeaseActive = Boolean(
+          executionRunId &&
+            (!bot.computer.executionLeaseExpiresAt ||
+              bot.computer.executionLeaseExpiresAt.getTime() > Date.now()),
+        );
+        const executionRun = executionRunId
+          ? await deps.prisma.run.findUnique({
+              where: { id: executionRunId },
+              select: { botId: true, status: true },
+            })
+          : null;
+        const executionRunActive = Boolean(
+          executionRun && ACTIVE_RUN_STATUSES.some((status) => status === executionRun.status),
+        );
+        const waitingForTakeover =
+          executionRun?.botId === bot.id && executionRun.status === "waiting_takeover";
+        if (executionRunId && !waitingForTakeover && (executionLeaseActive || executionRunActive)) {
+          throw new ORPCError("CONFLICT", { message: "Stop the bot first" });
+        }
+        const clearStaleExecution = Boolean(
+          executionRunId && !executionLeaseActive && !executionRunActive,
+        );
+
+        const leaseId = randomUUID();
+        const expiresAt = new Date(Date.now() + takeoverLeaseMs());
+        const granted = await deps.prisma.computer.updateMany({
+          where: {
+            id: bot.computer.id,
+            controlHolder: { not: "user" },
+            controlLeaseId: null,
+            executionRunId,
+            executionFence,
+          },
+          data: {
+            controlHolder: "user",
+            controlLeaseId: leaseId,
+            controlLeaseExpiresAt: expiresAt,
+            controlBotId: bot.id,
+            state: "running",
+            ...(clearStaleExecution
+              ? {
+                  executionRunId: null,
+                  executionBotId: null,
+                  executionLeaseExpiresAt: null,
+                }
+              : {}),
+          },
+        });
+        if (granted.count !== 1) {
+          const current = await deps.prisma.computer.findUniqueOrThrow({
+            where: { id: bot.computer.id },
+          });
+          if (!hasActiveComputerControl(current)) throw new ORPCError("CONFLICT");
+          await scheduleComputerControlExpiry(
+            deps.jobs,
+            current.id,
+            current.controlLeaseId!,
+            current.controlLeaseExpiresAt!,
+          );
+          return {
+            leaseId: current.controlLeaseId!,
+            expiresAt: current.controlLeaseExpiresAt!.toISOString(),
+          };
+        }
+        try {
+          await scheduleComputerControlExpiry(deps.jobs, bot.computer.id, leaseId, expiresAt);
+        } catch (error) {
+          await deps.prisma.computer.updateMany({
+            where: { id: bot.computer.id, controlLeaseId: leaseId },
+            data: {
+              controlHolder: "none",
+              controlLeaseId: null,
+              controlLeaseExpiresAt: null,
+              controlBotId: null,
+            },
+          });
+          throw error;
+        }
+        if (bot.thread) {
+          await deps.events.append({
+            workspaceId: context.actor.workspaceId,
+            threadId: bot.thread.id,
+            botId: bot.id,
+            type: "computer.takeover.granted",
+            payload: { leaseId },
+          });
+        }
+        scheduleComputerSleep(deps.jobs, bot.computer.id);
+        return { leaseId, expiresAt: expiresAt.toISOString() };
+      }),
+      release: authed.computer.release.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId);
+        if (!bot.computer) throw new IsolationError();
+        assertComputerAvailableToBot(bot.computer, bot.id);
+        const controlBotId = bot.computer.controlBotId ?? bot.id;
+        const storedControlBot =
+          controlBotId === bot.id
+            ? bot
+            : await deps.prisma.bot.findFirst({
+                where: {
+                  id: controlBotId,
+                  workspaceId: context.actor.workspaceId,
+                  userId: context.actor.userId,
+                },
+                include: { thread: true },
+              });
+        const controlBot = storedControlBot ?? bot;
+        const controlChanged =
+          bot.computer?.controlHolder !== "bot" ||
+          bot.computer.controlLeaseId !== null ||
+          bot.computer.controlLeaseExpiresAt !== null;
+        const shouldRevokeUserControl =
+          bot.computer?.controlHolder === "user" || Boolean(bot.computer?.controlLeaseId);
+        if (bot.computer?.providerRef && shouldRevokeUserControl) {
+          await deps.sandbox.setScreenControl?.(
+            toComputerRef(bot.computer),
+            false,
+            computerContext(context.actor, bot.id, "screen.release"),
+            bot.computer.controlLeaseId ?? undefined,
+          );
+        }
+        await deps.jobs.cancel(computerControlExpireJobKey(bot.computer.id));
+        await deps.prisma.computer.update({
+          where: { id: bot.computer.id },
+          data: {
+            controlHolder: "bot",
+            controlLeaseId: null,
+            controlLeaseExpiresAt: null,
+            controlBotId: null,
+          },
+        });
+        if (controlBot.thread && controlChanged) {
+          await deps.events.append({
+            workspaceId: context.actor.workspaceId,
+            threadId: controlBot.thread.id,
+            botId: controlBot.id,
+            type: "computer.takeover.released",
+            payload: { holder: "bot", reason: "released" },
+          });
+        }
+        const waiting = await deps.prisma.run.findFirst({
+          where: { botId: controlBot.id, status: "waiting_takeover" },
+          orderBy: { createdAt: "desc" },
+        });
+        if (waiting) await deps.jobs.enqueue(runContinueJob(waiting.id));
+        scheduleComputerSleep(deps.jobs, bot.computer.id);
+        return { ok: true as const };
+      }),
+      input: authed.computer.input.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId);
+        const computer = bot.computer;
+        if (computer) assertComputerAvailableToBot(computer, bot.id);
+        if (!computer || !hasActiveComputerControl(computer)) {
+          await expireStaleComputerControl(deps, computer);
+          throw new ORPCError("FORBIDDEN");
+        }
+        if (!computer.providerRef) return { ok: true as const };
+        const mapped =
+          input.kind === "key"
+            ? { kind: "key" as const, key: String(input.payload.key ?? "") }
+            : input.kind === "clipboard"
+              ? { kind: "clipboard" as const, text: String(input.payload.text ?? "") }
+              : {
+                  kind: "pointer" as const,
+                  x: Number(input.payload.x ?? 0),
+                  y: Number(input.payload.y ?? 0),
+                  button: (input.payload.button as "left" | "right" | undefined) ?? "left",
+                  type:
+                    (input.payload.type as "move" | "down" | "up" | "click" | undefined) ?? "click",
+                };
+        await deps.sandbox.sendInput(
+          toComputerRef(computer),
+          mapped,
+          { leaseId: computer.controlLeaseId ?? "lease", holder: "user", fence: 0 },
+          computerContext(context.actor, bot.id, "input"),
+        );
+        await deps.prisma.computer.updateMany({
+          where: { id: computer.id, state: "running" },
+          data: { updatedAt: new Date() },
+        });
+        scheduleComputerSleep(deps.jobs, computer.id);
+        return { ok: true as const };
+      }),
+      files: authed.computer.files.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId);
+        if (!bot.computer) throw new IsolationError();
+        const computer = bot.computer;
+        const computerMode = parseComputerMode(computer.scope);
+        const ctx = computerContext(context.actor, bot.id, "files");
+        const storedPath = resolveBotWorkspacePath(computerMode, bot.id, input.path);
+        let entries: Awaited<ReturnType<SandboxProvider["listFiles"]>>;
+        if (computer.state === "running" && computer.providerRef) {
+          await deps.prisma.computer.updateMany({
+            where: { id: computer.id, state: "running" },
+            data: { updatedAt: new Date() },
+          });
+          scheduleComputerSleep(deps.jobs, computer.id);
+          entries = await deps.sandbox.listFiles(toComputerRef(computer), storedPath, ctx);
+        } else {
+          entries = await deps.home.list(computer.homeKey, storedPath, ctx);
+        }
+        return entries.map((entry) => ({
+          ...entry,
+          path: displayBotWorkspacePath(computerMode, bot.id, input.path, entry.path),
+        }));
+      }),
+      readFile: authed.computer.readFile.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId);
+        if (!bot.computer) throw new IsolationError();
+        const computerMode = parseComputerMode(bot.computer.scope);
+        const ctx = computerContext(context.actor, bot.id, "read");
+        const storedPath = resolveBotWorkspacePath(computerMode, bot.id, input.path);
+        let content: string;
+        if (bot.computer.state === "running" && bot.computer.providerRef) {
+          await deps.prisma.computer.updateMany({
+            where: { id: bot.computer.id, state: "running" },
+            data: { updatedAt: new Date() },
+          });
+          scheduleComputerSleep(deps.jobs, bot.computer.id);
+          const bytes = await deps.sandbox.readFile(toComputerRef(bot.computer), storedPath, ctx, {
+            maxBytes: MAX_COMPUTER_TEXT_FILE_BYTES,
+          });
+          content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        } else {
+          try {
+            content = await deps.home.readFile(bot.computer.homeKey, storedPath, ctx, {
+              maxBytes: MAX_COMPUTER_TEXT_FILE_BYTES,
+            });
+          } catch (error) {
+            if (error instanceof Error && error.message.startsWith("agent home file exceeds ")) {
+              throw new ORPCError("BAD_REQUEST", { message: "file is too large to preview" });
+            }
+            throw error;
+          }
+        }
+        return { path: input.path, content };
+      }),
+      screenUrl: authed.computer.screenUrl.handler(async ({ context, input }) => {
+        let bot = await repos.getBot(context.actor, input.botId);
+        if (await expireStaleComputerControl(deps, bot.computer)) {
+          bot = await repos.getBot(context.actor, input.botId);
+        }
+        if (
+          !bot.computer?.providerRef ||
+          (bot.computer.state !== "running" && bot.computer.state !== "booting")
+        ) {
+          return { url: null };
+        }
+        const session = await deps.sandbox.connectScreen(
+          toComputerRef(bot.computer),
+          {
+            view: "stream",
+            interactive: hasActiveComputerControl(bot.computer),
+            controlToken: bot.computer.controlLeaseId ?? undefined,
+          },
+          computerContext(context.actor, bot.id, "screen"),
+        );
+        if (!session.url) return { url: null };
+        scheduleComputerSleep(deps.jobs, bot.computer.id);
+        const viewUrl = withViewOnly(session.url, !hasActiveComputerControl(bot.computer));
+        return {
+          url: addScreenProxyCapability(viewUrl, deps.env.screenProxySecret, deps.env.webOrigin),
+        };
+      }),
+      heartbeat: authed.computer.heartbeat.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId);
+        if (bot.computer?.state === "running" && bot.computer.providerRef) {
+          await deps.prisma.computer.updateMany({
+            where: { id: bot.computer.id, state: "running" },
+            data: { updatedAt: new Date() },
+          });
+          await touchRunningComputer(
+            { sandbox: deps.sandbox, jobs: deps.jobs },
+            {
+              id: bot.computer.id,
+              homeKey: bot.computer.homeKey,
+              providerRef: bot.computer.providerRef,
+              kind: bot.computer.kind,
+            },
+          ).catch(() => undefined);
+        }
+        return { ok: true as const };
+      }),
+    },
+    memory: {
+      list: authed.memory.list.handler(async ({ context, input }) => {
+        const docs = await deps.prisma.memoryDocument.findMany({
+          where: {
+            workspaceId: context.actor.workspaceId,
+            userId: context.actor.userId,
+            ...(input.botId ? { botId: input.botId } : {}),
+            ...(input.scope ? { scope: input.scope } : {}),
+          },
+        });
+        return docs.map((doc) => ({
+          id: doc.id,
+          scope: doc.scope as "bot" | "user",
+          botId: doc.botId,
+          path: doc.path,
+          content: doc.content,
+          revision: doc.revision,
+          updatedAt: doc.updatedAt.toISOString(),
+        }));
+      }),
+      update: authed.memory.update.handler(async ({ context, input }) => {
+        const doc = await deps.prisma.memoryDocument.findFirst({
+          where: {
+            id: input.documentId,
+            workspaceId: context.actor.workspaceId,
+            userId: context.actor.userId,
+          },
+        });
+        if (!doc) throw new IsolationError();
+        const updated = await deps.memory.commit(
+          {
+            scope: doc.scope as "bot" | "user",
+            botId: doc.botId ?? undefined,
+            path: doc.path,
+            content: input.content,
+          },
+          {
+            operationId: "mem",
+            traceId: "mem",
+            workspaceId: context.actor.workspaceId,
+            userId: context.actor.userId,
+            signal: new AbortController().signal,
+          },
+        );
+        return {
+          id: updated.id,
+          scope: doc.scope as "bot" | "user",
+          botId: doc.botId,
+          path: updated.path,
+          content: updated.content,
+          revision: updated.revision,
+          updatedAt: new Date().toISOString(),
+        };
+      }),
+      exportMarkdown: authed.memory.exportMarkdown.handler(async ({ context, input }) => {
+        const docs = await deps.prisma.memoryDocument.findMany({
+          where: {
+            workspaceId: context.actor.workspaceId,
+            userId: context.actor.userId,
+            ...(input.botId ? { botId: input.botId } : {}),
+          },
+        });
+        return docs.map((d) => `# ${d.path}\n\n${d.content}`).join("\n\n");
+      }),
+    },
+    routines: {
+      list: authed.routines.list.handler(async ({ context, input }) => {
+        await repos.getBot(context.actor, input.botId);
+        const rows = await deps.prisma.routine.findMany({
+          where: { botId: input.botId, workspaceId: context.actor.workspaceId },
+        });
+        return rows.map(mapRoutine);
+      }),
+      create: authed.routines.create.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId);
+        const row = await deps.prisma.routine.create({
+          data: {
+            workspaceId: context.actor.workspaceId,
+            botId: input.botId,
+            userId: context.actor.userId,
+            name: input.name,
+            prompt: input.prompt,
+            cron: input.cron,
+            timezone: input.timezone,
+            notify: input.notify,
+            active: input.active,
+            nextRunAt: input.active ? nextCronDate(input.cron, new Date(), input.timezone) : null,
+          },
+        });
+        if (bot.thread) {
+          await deps.events.append({
+            workspaceId: context.actor.workspaceId,
+            threadId: bot.thread.id,
+            botId: bot.id,
+            type: "routine.created",
+            payload: { name: row.name },
+          });
+        }
+        if (row.active && row.nextRunAt) {
+          await deps.jobs.enqueue(routineWakeupJob(row.id, row.nextRunAt));
+        }
+        return mapRoutine(row);
+      }),
+      update: authed.routines.update.handler(async ({ context, input }) => {
+        const existing = await deps.prisma.routine.findFirst({
+          where: {
+            id: input.routineId,
+            workspaceId: context.actor.workspaceId,
+            userId: context.actor.userId,
+          },
+        });
+        if (!existing) throw new IsolationError();
+        const active = input.active ?? existing.active;
+        const cron = input.cron ?? existing.cron;
+        const timezone = input.timezone ?? existing.timezone;
+        const scheduleChanged =
+          (!existing.active && active) ||
+          (input.cron !== undefined && input.cron !== existing.cron) ||
+          (input.timezone !== undefined && input.timezone !== existing.timezone);
+        const nextRunAt = !active
+          ? null
+          : scheduleChanged || !existing.nextRunAt
+            ? nextCronDate(cron, new Date(), timezone)
+            : existing.nextRunAt;
+        const row = await deps.prisma.routine.update({
+          where: { id: existing.id },
+          data: {
+            name: input.name,
+            prompt: input.prompt,
+            cron: input.cron,
+            timezone: input.timezone,
+            active: input.active,
+            notify: input.notify,
+            nextRunAt,
+          },
+        });
+        const bot = await repos.getBot(context.actor, row.botId);
+        if (bot.thread) {
+          await deps.events.append({
+            workspaceId: context.actor.workspaceId,
+            threadId: bot.thread.id,
+            botId: bot.id,
+            type: "routine.updated",
+            payload: { routineId: row.id, active: row.active },
+          });
+        }
+        const scheduleNeedsSync =
+          existing.active !== row.active ||
+          scheduleChanged ||
+          (!existing.nextRunAt && !!row.nextRunAt);
+        if (scheduleNeedsSync) {
+          if (row.active && row.nextRunAt) {
+            await deps.jobs.enqueue(routineWakeupJob(row.id, row.nextRunAt));
+          } else {
+            await deps.jobs.cancel(routineJobKey(row.id));
+          }
+        }
+        return mapRoutine(row);
+      }),
+      remove: authed.routines.remove.handler(async ({ context, input }) => {
+        const existing = await deps.prisma.routine.findFirst({
+          where: { id: input.routineId, workspaceId: context.actor.workspaceId },
+        });
+        if (!existing) throw new IsolationError();
+        await deps.prisma.routine.delete({ where: { id: existing.id } });
+        await deps.jobs.cancel(routineJobKey(existing.id));
+        return { ok: true as const };
+      }),
+      testRun: authed.routines.testRun.handler(async ({ context, input }) => {
+        const routine = await deps.prisma.routine.findFirst({
+          where: { id: input.routineId, workspaceId: context.actor.workspaceId },
+        });
+        if (!routine) throw new IsolationError();
+        const bot = await repos.getBot(context.actor, routine.botId);
+        if (!bot.thread) throw new IsolationError();
+        const task = await deps.prisma.task.create({
+          data: {
+            workspaceId: context.actor.workspaceId,
+            botId: bot.id,
+            threadId: bot.thread.id,
+            userId: context.actor.userId,
+            prompt: routine.prompt,
+            status: "queued",
+          },
+        });
+        const run = await deps.prisma.run.create({
+          data: {
+            workspaceId: context.actor.workspaceId,
+            botId: bot.id,
+            threadId: bot.thread.id,
+            taskId: task.id,
+            userId: context.actor.userId,
+            status: "queued",
+            trigger: "routine",
+          },
+        });
+        await deps.jobs.enqueue(runContinueJob(run.id));
+        return { runId: run.id };
+      }),
+    },
+    capabilities: {
+      list: authed.capabilities.list.handler(async ({ context, input }) => {
+        const own = await deps.prisma.capabilityInstall.findMany({
+          where: { workspaceId: context.actor.workspaceId, userId: context.actor.userId },
+          orderBy: { createdAt: "desc" },
+        });
+        const globalSkills =
+          input?.kind === "skill"
+            ? await deps.prisma.capabilityInstall.findMany({
+                where: { workspaceId: context.actor.workspaceId, kind: "skill" },
+                orderBy: { createdAt: "desc" },
+              })
+            : [];
+        const seen = new Set(own.map((row) => row.id));
+        const rows = [
+          ...own,
+          ...globalSkills.filter((row) => {
+            const scope = (row.config as { scope?: string }).scope === "bot" ? "bot" : "deployment";
+            return scope === "deployment" && !seen.has(row.id);
+          }),
+        ];
+        return rows
+          .filter((row) => {
+            if (input?.kind && row.kind !== input.kind) return false;
+            const cfg = row.config as { botId?: string; scope?: string };
+            const scope = cfg.scope === "bot" ? "bot" : "deployment";
+            if (input?.scope && scope !== input.scope) return false;
+            if (input?.botId) return cfg.botId === input.botId || scope === "deployment";
+            return true;
+          })
+          .map((row) => ({
+            id: row.id,
+            kind: row.kind as "skill" | "plugin" | "mcp" | "connection",
+            name: row.name,
+            source: row.source,
+            version: row.version,
+            digest: row.digest,
+            config: row.config as Record<string, unknown>,
+            createdAt: row.createdAt.toISOString(),
+          }));
+      }),
+      install: authed.capabilities.install.handler(async ({ context, input }) => {
+        let config = { ...(input.config ?? {}) } as Record<string, unknown>;
+        if (input.kind === "skill") {
+          const scope = input.scope ?? (typeof config.scope === "string" ? config.scope : "deployment");
+          if (scope !== "deployment" && scope !== "bot") {
+            throw new ORPCError("BAD_REQUEST", { message: "invalid skill scope" });
+          }
+          if (scope === "deployment" && !context.actor.isDeploymentOwner) {
+            throw new ORPCError("FORBIDDEN");
+          }
+          const botId = input.botId ?? (typeof config.botId === "string" ? config.botId : undefined);
+          if (scope === "bot") {
+            if (!botId) throw new ORPCError("BAD_REQUEST", { message: "botId is required" });
+            await repos.getBot(context.actor, botId);
+          }
+          const name = assertSkillName(input.name);
+          const description =
+            input.description ??
+            (typeof config.description === "string" ? config.description : name);
+          const content = input.content ?? (typeof config.content === "string" ? config.content : "");
+          if (!content.trim()) {
+            throw new ORPCError("BAD_REQUEST", { message: "skill content is required" });
+          }
+          await writeBotSkill(deps.dataDir, {
+            name,
+            description,
+            content,
+            scope,
+            botId,
+          });
+          config = { ...config, description, content, scope, ...(botId ? { botId } : {}) };
+        }
+        const row = await deps.prisma.capabilityInstall.create({
+          data: {
+            workspaceId: context.actor.workspaceId,
+            userId: context.actor.userId,
+            kind: input.kind,
+            name: input.kind === "skill" ? assertSkillName(input.name) : input.name,
+            source: input.source,
+            config: config as Prisma.InputJsonValue,
+            digest: "sha256:local",
+            version: "0.0.0",
+          },
+        });
+        return {
+          id: row.id,
+          kind: row.kind as "skill" | "plugin" | "mcp" | "connection",
+          name: row.name,
+          source: row.source,
+          version: row.version,
+          digest: row.digest,
+          config: row.config as Record<string, unknown>,
+          createdAt: row.createdAt.toISOString(),
+        };
+      }),
+      update: authed.capabilities.update.handler(async ({ context, input }) => {
+        const row = await deps.prisma.capabilityInstall.findFirst({
+          where: {
+            id: input.id,
+            workspaceId: context.actor.workspaceId,
+          },
+        });
+        if (!row || row.kind !== "skill") throw new IsolationError();
+        const cfg = row.config as { scope?: string; botId?: string; description?: string; content?: string };
+        const scope = cfg.scope === "bot" ? "bot" : "deployment";
+        if (scope === "deployment" && !context.actor.isDeploymentOwner) {
+          throw new ORPCError("FORBIDDEN");
+        }
+        if (scope === "bot") {
+          if (row.userId !== context.actor.userId) throw new IsolationError();
+          if (cfg.botId) await repos.getBot(context.actor, cfg.botId);
+        }
+        const description = input.description ?? cfg.description ?? row.name;
+        const content = input.content ?? cfg.content ?? "";
+        if (!content.trim()) {
+          throw new ORPCError("BAD_REQUEST", { message: "skill content is required" });
+        }
+        await writeBotSkill(deps.dataDir, {
+          name: row.name,
+          description,
+          content,
+          scope,
+          botId: cfg.botId,
+        });
+        const nextConfig = { ...cfg, description, content, scope };
+        const updated = await deps.prisma.capabilityInstall.update({
+          where: { id: row.id },
+          data: { config: nextConfig as Prisma.InputJsonValue },
+        });
+        return {
+          id: updated.id,
+          kind: updated.kind as "skill" | "plugin" | "mcp" | "connection",
+          name: updated.name,
+          source: updated.source,
+          version: updated.version,
+          digest: updated.digest,
+          config: updated.config as Record<string, unknown>,
+          createdAt: updated.createdAt.toISOString(),
+        };
+      }),
+      remove: authed.capabilities.remove.handler(async ({ context, input }) => {
+        const row = await deps.prisma.capabilityInstall.findFirst({
+          where: {
+            id: input.id,
+            workspaceId: context.actor.workspaceId,
+          },
+        });
+        if (!row) return { ok: true as const };
+        const cfg = row.config as { scope?: string; botId?: string };
+        const scope = cfg.scope === "bot" ? "bot" : "deployment";
+        if (row.kind === "skill" && scope === "deployment" && !context.actor.isDeploymentOwner) {
+          throw new ORPCError("FORBIDDEN");
+        }
+        if (scope === "bot" && row.userId !== context.actor.userId) {
+          throw new IsolationError();
+        }
+        if (row.kind === "skill") {
+          await removeBotSkill(deps.dataDir, {
+            name: row.name,
+            scope,
+            botId: cfg.botId,
+          });
+        }
+        await deps.prisma.capabilityInstall.deleteMany({
+          where: { id: input.id, workspaceId: context.actor.workspaceId },
+        });
+        return { ok: true as const };
+      }),
+    },
+    connections: {
+      catalog: authed.connections.catalog.handler(async ({ context, input }) => {
+        if (!deps.composio) return [];
+        try {
+          return await deps.composio.catalog(context.actor.userId, input.query);
+        } catch {
+          return [];
+        }
+      }),
+      list: authed.connections.list.handler(async ({ context }) => {
+        const rows = await deps.prisma.connection.findMany({
+          where: { workspaceId: context.actor.workspaceId, userId: context.actor.userId },
+        });
+        return rows.map((row) => ({
+          id: row.id,
+          provider: row.provider,
+          displayName: row.displayName,
+          status: row.status as "pending" | "connected" | "revoked" | "error",
+          capabilities: [],
+          createdAt: row.createdAt.toISOString(),
+        }));
+      }),
+      begin: authed.connections.begin.handler(async ({ context, input }) => {
+        const row = await deps.prisma.connection.create({
+          data: {
+            workspaceId: context.actor.workspaceId,
+            userId: context.actor.userId,
+            provider: input.provider,
+            displayName: input.displayName,
+            status: "pending",
+          },
+        });
+        if (!deps.composio) {
+          return { connectionId: row.id, authorizationUrl: null };
+        }
+        try {
+          const auth = await deps.composio.begin(
+            { provider: input.provider, redirectUrl: `${deps.env.webOrigin}/app` },
+            {
+              operationId: "connections.begin",
+              traceId: "connections.begin",
+              workspaceId: context.actor.workspaceId,
+              userId: context.actor.userId,
+              signal: new AbortController().signal,
+            },
+          );
+          await deps.prisma.connection.update({
+            where: { id: row.id },
+            data: {
+              status: auth.authorizationUrl ? "pending" : "connected",
+              providerRef: auth.state || null,
+              metadata: { state: auth.state },
+            },
+          });
+          return { connectionId: row.id, authorizationUrl: auth.authorizationUrl };
+        } catch (error) {
+          await deps.prisma.connection.update({
+            where: { id: row.id },
+            data: { status: "error" },
+          });
+          throw new ORPCError("BAD_REQUEST", { message: sanitizeComposioError(error) });
+        }
+      }),
+      complete: authed.connections.complete.handler(async ({ context, input }) => {
+        const existing = await deps.prisma.connection.findFirst({
+          where: {
+            id: input.connectionId,
+            workspaceId: context.actor.workspaceId,
+            userId: context.actor.userId,
+          },
+        });
+        if (!existing) throw new IsolationError();
+        if (deps.composio) {
+          const ready = await deps.composio.connectionReady(
+            context.actor.userId,
+            existing.provider,
+          );
+          if (ready) {
+            await deps.prisma.connection.update({
+              where: { id: existing.id },
+              data: { status: "connected" },
+            });
+          }
+        } else {
+          await deps.prisma.connection.update({
+            where: { id: existing.id },
+            data: { status: "connected" },
+          });
+        }
+        const row = await deps.prisma.connection.findFirstOrThrow({ where: { id: existing.id } });
+        return {
+          id: row.id,
+          provider: row.provider,
+          displayName: row.displayName,
+          status: row.status as "pending" | "connected" | "revoked" | "error",
+          capabilities: [],
+          createdAt: row.createdAt.toISOString(),
+        };
+      }),
+      revoke: authed.connections.revoke.handler(async ({ context, input }) => {
+        const row = await deps.prisma.connection.findFirst({
+          where: {
+            id: input.connectionId,
+            workspaceId: context.actor.workspaceId,
+            userId: context.actor.userId,
+          },
+        });
+        if (row && deps.composio) {
+          await deps.composio.revoke(row.provider, {
+            operationId: "connections.revoke",
+            traceId: "connections.revoke",
+            workspaceId: context.actor.workspaceId,
+            userId: context.actor.userId,
+            signal: new AbortController().signal,
+          });
+        }
+        await deps.prisma.connection.updateMany({
+          where: { id: input.connectionId, workspaceId: context.actor.workspaceId },
+          data: { status: "revoked" },
+        });
+        return { ok: true as const };
+      }),
+    },
+    artifacts: {
+      list: authed.artifacts.list.handler(async ({ context, input }) => {
+        await repos.getBot(context.actor, input.botId);
+        const rows = await deps.prisma.artifact.findMany({
+          where: { botId: input.botId, workspaceId: context.actor.workspaceId },
+        });
+        return rows.map((row) => ({
+          id: row.id,
+          botId: row.botId,
+          runId: row.runId,
+          name: row.name,
+          mimeType: row.mimeType,
+          size: row.size,
+          createdAt: row.createdAt.toISOString(),
+        }));
+      }),
+      upload: authed.artifacts.upload.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId);
+        if (!bot.computer) throw new IsolationError();
+        let bytes: Buffer;
+        try {
+          bytes = Buffer.from(input.contentBase64, "base64");
+        } catch {
+          throw new ORPCError("BAD_REQUEST", { message: "invalid base64" });
+        }
+        if (!bytes.length) {
+          throw new ORPCError("BAD_REQUEST", { message: "empty file" });
+        }
+        if (bytes.length > MAX_UPLOAD_BYTES) {
+          throw new ORPCError("BAD_REQUEST", { message: "file too large (max 20MB)" });
+        }
+        const safeName = safeUploadName(input.name);
+        const requestedPath = `uploads/${Date.now()}-${safeName}`;
+        const mode = parseComputerMode(bot.computer.scope);
+        const storedPath = resolveBotWorkspacePath(mode, bot.id, requestedPath);
+        const ctx = computerContext(context.actor, bot.id, `upload:${randomUUID()}`);
+        const manualRunId = `upload:${randomUUID()}`;
+        let lease: ComputerExecutionLease | null = null;
+        try {
+          lease = await acquireComputerExecutionLease(deps.prisma, {
+            computerId: bot.computer.id,
+            runId: manualRunId,
+            botId: bot.id,
+          });
+        } catch (error) {
+          if (error instanceof ComputerBusyError) {
+            throw new ORPCError("CONFLICT", { message: "Computer is busy" });
+          }
+          throw error;
+        }
+        try {
+          const ref = await provisionComputer(deps, bot.computer.id, ctx);
+          await deps.sandbox.writeFile(
+            ref,
+            { path: storedPath, content: bytes },
+            ctx,
+          );
+          scheduleComputerSleep(deps.jobs, bot.computer.id);
+        } finally {
+          await releaseComputerExecutionLease(deps.prisma, lease);
+        }
+        const hash = createHash("sha256").update(bytes).digest("hex");
+        const row = await deps.prisma.artifact.create({
+          data: {
+            workspaceId: context.actor.workspaceId,
+            botId: bot.id,
+            userId: context.actor.userId,
+            name: safeName,
+            mimeType: input.mimeType?.trim() || "application/octet-stream",
+            size: bytes.length,
+            hash,
+            storageKey: storedPath,
+          },
+        });
+        const workspacePath =
+          displayBotWorkspacePath(mode, bot.id, requestedPath, storedPath) || requestedPath;
+        return {
+          id: row.id,
+          botId: row.botId,
+          runId: row.runId,
+          name: row.name,
+          mimeType: row.mimeType,
+          size: row.size,
+          createdAt: row.createdAt.toISOString(),
+          workspacePath,
+        };
+      }),
+    },
+    usage: {
+      list: authed.usage.list.handler(async ({ context }) => {
+        const rows = await deps.prisma.usageRecord.findMany({
+          where: { workspaceId: context.actor.workspaceId, userId: context.actor.userId },
+          orderBy: { createdAt: "desc" },
+          take: 100,
+        });
+        return rows.map((row) => ({
+          id: row.id,
+          botId: row.botId,
+          runId: row.runId,
+          provider: row.provider,
+          model: row.model,
+          inputTokens: row.inputTokens,
+          outputTokens: row.outputTokens,
+          createdAt: row.createdAt.toISOString(),
+        }));
+      }),
+      summary: authed.usage.summary.handler(async ({ context }) => {
+        const result = await deps.prisma.usageRecord.aggregate({
+          where: { workspaceId: context.actor.workspaceId, userId: context.actor.userId },
+          _sum: { inputTokens: true, outputTokens: true },
+          _count: { _all: true },
+        });
+        return {
+          inputTokens: result._sum.inputTokens ?? 0,
+          outputTokens: result._sum.outputTokens ?? 0,
+          runs: result._count._all,
+        };
+      }),
+    },
+    export: {
+      bot: authed.export.bot.handler(async ({ context, input }) => {
+        const bot = await repos.getBot(context.actor, input.botId);
+        if (!bot.thread || !bot.computer) throw new IsolationError();
+        const homeKey = bot.computer.homeKey;
+        const exportContext = {
+          operationId: "export",
+          traceId: "export",
+          workspaceId: context.actor.workspaceId,
+          userId: context.actor.userId,
+          signal: new AbortController().signal,
+        };
+        const [memory, routines, files, history] = await Promise.all([
+          deps.prisma.memoryDocument.findMany({
+            where: { botId: input.botId, workspaceId: context.actor.workspaceId },
+          }),
+          deps.prisma.routine.findMany({
+            where: { botId: input.botId, workspaceId: context.actor.workspaceId },
+          }),
+          (async () => {
+            const exported: Array<{ path: string; content: string }> = [];
+            for await (const file of deps.home.exportHome(homeKey, exportContext)) {
+              exported.push({
+                path: file.path,
+                content: new TextDecoder().decode(file.content),
+              });
+            }
+            return exported;
+          })(),
+          loadAllMessages(deps.prisma, bot.thread.id, EXPORT_MESSAGE_PAGE_SIZE),
+        ]);
+        return {
+          version: 1 as const,
+          exportedAt: new Date().toISOString(),
+          bot: {
+            name: bot.name,
+            title: bot.title,
+            description: bot.description,
+            instructions: bot.instructions,
+          },
+          memory: memory.map((m) => ({ path: m.path, content: m.content })),
+          routines: routines.map((r) => ({
+            name: r.name,
+            prompt: r.prompt,
+            cron: r.cron,
+            timezone: r.timezone,
+          })),
+          files,
+          history,
+        };
+      }),
+    },
+    notifications: {
+      registerPush: authed.notifications.registerPush.handler(async ({ context, input }) => {
+        await savePushToken(deps.dataDir, context.actor.userId, input.token);
+        return { ok: true as const };
+      }),
+    },
+  });
+}
+
+async function snapshot(deps: RouterDeps, actor: Actor, botId: string): Promise<ThreadSnapshot> {
+  const bot = await createRepos(deps.prisma).getBot(actor, botId);
+  if (!bot.thread) throw new IsolationError();
+  const [messagePage, run, last, busyBot] = await Promise.all([
+    loadMessagePage(deps.prisma, bot.thread.id, undefined, THREAD_MESSAGE_PAGE_SIZE),
+    deps.prisma.run.findFirst({
+      where: {
+        botId,
+        status: { in: [...ACTIVE_RUN_STATUSES] },
+      },
+      orderBy: { createdAt: "desc" },
+    }),
+    deps.prisma.event.findFirst({
+      where: { threadId: bot.thread.id },
+      orderBy: { seq: "desc" },
+      select: { seq: true },
+    }),
+    bot.computer && isComputerBusyForBot(bot.computer, botId)
+      ? deps.prisma.bot.findUnique({
+          where: { id: bot.computer.executionBotId! },
+          select: { name: true },
+        })
+      : null,
+  ]);
+  const liveEvents = run
+    ? await deps.prisma.event.findMany({
+        where: {
+          threadId: bot.thread.id,
+          runId: run.id,
+          type: { in: ["thread.progress", "thread.subagent"] },
+        },
+        orderBy: { seq: "asc" },
+      })
+    : [];
+  const projected = projectMessages(liveEvents);
+  const persisted = messagePage.messages;
+  const live = projected.filter((message) => {
+    if (message.blocks.some((block) => block.kind === "progress")) return true;
+    if (!message.id.startsWith("subagent:")) return false;
+    return !persisted.some((row) =>
+      row.blocks.some(
+        (block) => block.kind === "subagent" && message.id === `subagent:${block.agentId}`,
+      ),
+    );
+  });
+  const messages = [...persisted, ...live];
+  return {
+    botId,
+    threadId: bot.thread.id,
+    cursor: last?.seq ?? -1,
+    messages,
+    olderCursor: messagePage.olderCursor,
+    run: run
+      ? {
+          id: run.id,
+          botId: run.botId,
+          threadId: run.threadId,
+          taskId: run.taskId,
+          status: run.status as never,
+          trigger: run.trigger as never,
+          modelProvider: run.modelProvider,
+          modelId: run.modelId,
+          error: run.error,
+          startedAt: run.startedAt?.toISOString() ?? null,
+          completedAt: run.completedAt?.toISOString() ?? null,
+        }
+      : null,
+    computer: toComputerStatus(botId, bot.computer, busyBot?.name ?? null),
+  };
+}
+
+async function computerStatus(
+  deps: RouterDeps,
+  actor: Actor,
+  botId: string,
+): Promise<ComputerStatus> {
+  const repos = createRepos(deps.prisma);
+  let bot = await repos.getBot(actor, botId);
+  if (await expireStaleComputerControl(deps, bot.computer)) {
+    bot = await repos.getBot(actor, botId);
+  }
+  const busyBot =
+    bot.computer && isComputerBusyForBot(bot.computer, botId)
+      ? await deps.prisma.bot.findUnique({
+          where: { id: bot.computer.executionBotId! },
+          select: { name: true },
+        })
+      : null;
+  return toComputerStatus(botId, bot.computer, busyBot?.name ?? null);
+}
+
+async function expireStaleComputerControl(
+  deps: RouterDeps,
+  computer:
+    | (NonNullable<Parameters<typeof hasActiveComputerControl>[0]> & { id: string })
+    | null
+    | undefined,
+): Promise<boolean> {
+  const leaseId = computer?.controlLeaseId;
+  if (!leaseId || hasActiveComputerControl(computer)) return false;
+  await expireComputerControl(deps, computer.id, leaseId).catch(() => undefined);
+  return true;
+}
+
+function assertComputerAvailableToBot(
+  computer: {
+    scope: string;
+    executionBotId: string | null;
+    executionLeaseExpiresAt: Date | null;
+    controlHolder: string;
+  },
+  botId: string,
+): void {
+  if (isComputerBusyForBot(computer, botId)) {
+    throw new ORPCError("CONFLICT", { message: "Computer is busy" });
+  }
+}
+
+function isComputerBusyForBot(
+  computer: {
+    scope: string;
+    executionBotId: string | null;
+    executionLeaseExpiresAt: Date | null;
+    controlHolder: string;
+  },
+  botId: string,
+): boolean {
+  return Boolean(
+    computer.scope === "team" &&
+      computer.executionBotId &&
+      computer.executionBotId !== botId &&
+      (computer.controlHolder === "user" ||
+        !computer.executionLeaseExpiresAt ||
+        computer.executionLeaseExpiresAt.getTime() > Date.now()),
+  );
+}
+
+function toComputerStatus(
+  botId: string,
+  computer: {
+    kind: string;
+    state: string;
+    scope: string;
+    controlHolder: string;
+    homeRevision: string;
+    executionBotId: string | null;
+    executionLeaseExpiresAt: Date | null;
+  } | null,
+  busyBotName: string | null,
+): ComputerStatus {
+  const state =
+    computer?.state === "suspending"
+      ? "running"
+      : computer?.state === "stopped" ||
+          computer?.state === "booting" ||
+          computer?.state === "running" ||
+          computer?.state === "suspended" ||
+          computer?.state === "error"
+        ? computer.state
+        : "stopped";
+  return {
+    botId,
+    mode: computer?.scope === "dedicated" ? "dedicated" : "team",
+    kind: (computer?.kind ?? "fake") as ComputerStatus["kind"],
+    state,
+    controlHolder: (computer?.controlHolder ?? "none") as ComputerStatus["controlHolder"],
+    screenAvailable: state === "running" || state === "booting",
+    homeRevision: computer?.homeRevision ?? null,
+    busyBotName: computer && isComputerBusyForBot(computer, botId) ? busyBotName : null,
+  };
+}
+
+async function deploymentDto(prisma: PrismaClient, sandboxProvider: string) {
+  const settings = await prisma.deploymentSettings.findUnique({ where: { id: "default" } });
+  return {
+    ownerUserId: settings?.ownerUserId ?? null,
+    signupsEnabled: settings?.signupsEnabled ?? true,
+    signupAllowlist: settings?.signupAllowlist
+      ? settings.signupAllowlist.split(",").filter(Boolean)
+      : [],
+    hasDeploymentModelCredential: Boolean(settings?.deploymentModelCredentialCipher),
+    customProviders: parseCustomProvidersJson(settings?.customProvidersJson ?? null).map(
+      ({ apiKey, ...provider }) => ({
+        ...provider,
+        apiKeySet: Boolean(apiKey),
+      }),
+    ),
+    defaultProvider: settings?.defaultModelProvider ?? null,
+    defaultModel: settings?.defaultModelId ?? null,
+    computerHost: computerHostFor(settings?.computerHost, sandboxProvider),
+    canChooseHostComputer: sandboxProvider === "docker",
+  };
+}
+
+function computerHostFor(
+  stored: string | null | undefined,
+  sandboxProvider: string,
+): "docker" | "this-mac" | null {
+  if (sandboxProvider === "desktop") return "this-mac";
+  if (sandboxProvider !== "docker") return null;
+  if (stored === "this-mac" || stored === "docker") return stored;
+  return null;
+}
+
+async function persistModelCredential(
+  deps: RouterDeps,
+  actor: Actor,
+  input: { provider: string; plaintext: string; label?: string; modelId?: string },
+) {
+  const stored = await deps.secrets.put(input.plaintext, {
+    operationId: "cred",
+    traceId: "cred",
+    workspaceId: actor.workspaceId,
+    userId: actor.userId,
+    signal: new AbortController().signal,
+  });
+  const secret = await deps.prisma.secret.create({
+    data: {
+      id: stored.id,
+      userId: actor.userId,
+      workspaceId: actor.workspaceId,
+      kind: "model",
+      ciphertext: stored.ciphertext,
+    },
+  });
+  await deps.prisma.userModelCredential.updateMany({
+    where: { userId: actor.userId },
+    data: { isDefault: false },
+  });
+  const cred = await deps.prisma.userModelCredential.create({
+    data: {
+      userId: actor.userId,
+      workspaceId: actor.workspaceId,
+      provider: input.provider,
+      label: input.label ?? input.provider,
+      secretId: secret.id,
+      isDefault: true,
+      defaultModel: input.modelId ?? deps.env.defaultModel,
+    },
+  });
+  return {
+    id: cred.id,
+    provider: cred.provider,
+    label: cred.label,
+    hasKey: true,
+    isDefault: true,
+    defaultModel: cred.defaultModel ?? null,
+  };
+}
+
+function mapRoutine(row: {
+  id: string;
+  botId: string;
+  name: string;
+  prompt: string;
+  cron: string;
+  timezone: string;
+  active: boolean;
+  notify: boolean;
+  lastRunAt: Date | null;
+  nextRunAt: Date | null;
+  createdAt: Date;
+}) {
+  return {
+    id: row.id,
+    botId: row.botId,
+    name: row.name,
+    prompt: row.prompt,
+    cron: row.cron,
+    timezone: row.timezone,
+    active: row.active,
+    notify: row.notify,
+    lastRunAt: row.lastRunAt?.toISOString() ?? null,
+    nextRunAt: row.nextRunAt?.toISOString() ?? null,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+function withViewOnly(url: string, viewOnly: boolean) {
+  try {
+    const parsed = new URL(url);
+    parsed.searchParams.set("view_only", viewOnly ? "true" : "false");
+    return parsed.toString();
+  } catch {
+    const join = url.includes("?") ? "&" : "?";
+    return `${url}${join}view_only=${viewOnly ? "true" : "false"}`;
+  }
+}
+
+function duplicateBotName(name: string) {
+  return `${name.slice(0, 75)} copy`;
+}
+
+async function setThreadUnread(prisma: PrismaClient, actor: Actor, botId: string, unread: boolean) {
+  const result = await prisma.thread.updateMany({
+    where: { botId, workspaceId: actor.workspaceId, userId: actor.userId },
+    data: { unread },
+  });
+  if (result.count !== 1) throw new IsolationError();
+}
