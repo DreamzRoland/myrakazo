@@ -270,7 +270,8 @@ function MessageBubble({
   onOpenBot: (botId: string, name: string) => void;
 }) {
   const special = message.blocks.find(
-    (block) => block.kind === "subagent" || block.kind === "child_bot",
+    (block) =>
+      block.kind === "subagent" || block.kind === "child_bot" || block.kind === "assignment",
   );
   if (special?.kind === "subagent") {
     const running = special.status === "running";
@@ -308,6 +309,32 @@ function MessageBubble({
           </View>
         ) : null}
       </View>
+    );
+  }
+  if (special?.kind === "assignment") {
+    return (
+      <Pressable
+        onPress={() => onOpenBot(String(special.toBotId ?? ""), String(special.toName ?? "Bot"))}
+        style={{
+          width: "90%",
+          borderRadius: 18,
+          borderWidth: 1,
+          borderColor: "#232326",
+          backgroundColor: "#17171A",
+          paddingHorizontal: 16,
+          paddingVertical: 14,
+        }}
+      >
+        <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
+          <Text style={{ color: "#ECECEE", fontSize: 15, fontWeight: "600" }}>
+            {String(special.title ?? "任务")}
+          </Text>
+          <Text style={{ color: "#85858A", fontSize: 13 }}>{String(special.status ?? "")}</Text>
+        </View>
+        <Text style={{ color: "#A8A8AD", marginTop: 8, fontSize: 14 }}>
+          {String(special.resultSummary || special.progress || special.toName || "")}
+        </Text>
+      </Pressable>
     );
   }
   if (special?.kind === "child_bot") {

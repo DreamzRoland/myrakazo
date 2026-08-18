@@ -4,6 +4,7 @@ export * from "./bot-skills.js";
 export * from "./builtin-tools.js";
 export * from "./child-bots.js";
 export * from "./composio-catalog-cache.js";
+export * from "./crew-tools.js";
 export * from "./composio-connector.js";
 export * from "./computer-control.js";
 export * from "./computer-idle.js";

@@ -348,10 +348,20 @@ export function ShellPage() {
     };
   }, [active?.id, markBotReadIfVisible]);
 
-  const filtered = useMemo(
-    () => bots.filter((b) => `${b.name} ${b.preview}`.toLowerCase().includes(query.toLowerCase())),
-    [bots, query],
-  );
+  const filtered = useMemo(() => {
+    const match = bots.filter((b) =>
+      `${b.name} ${b.preview}`.toLowerCase().includes(query.toLowerCase()),
+    );
+    const roots = match.filter(
+      (bot) => !bot.parentBotId || !match.some((candidate) => candidate.id === bot.parentBotId),
+    );
+    const ordered: Bot[] = [];
+    for (const root of roots) {
+      ordered.push(root);
+      ordered.push(...match.filter((bot) => bot.parentBotId === root.id));
+    }
+    return ordered;
+  }, [bots, query]);
   const answerableAskMessageId = latestAnswerableAskMessageId(snapshot);
   const slashQuery = parseSlashQuery(draft);
   const slashMatches = useMemo(() => {
@@ -564,6 +574,7 @@ export function ShellPage() {
               className="flex gap-3 rounded-xl px-2.5 py-[11px] text-left"
               style={{
                 background: active?.id === bot.id ? "#161618" : "transparent",
+                paddingLeft: bot.parentBotId ? 22 : undefined,
               }}
             >
               <BotAvatar color={bot.color} size={38} />
@@ -1330,13 +1341,14 @@ function applyThreadEvent(
   setSnapshot: Dispatch<SetStateAction<ThreadSnapshot | null>>,
   setComputer: Dispatch<SetStateAction<ComputerStatus | null>>,
 ) {
-  if (
-    event.type === "thread.progress" ||
-    event.type === "thread.subagent" ||
-    event.type === "thread.message.created" ||
-    event.type === "thread.message.updated" ||
-    event.type === "run.waiting_input"
-  ) {
+            if (
+              event.type === "thread.progress" ||
+              event.type === "thread.subagent" ||
+              event.type === "assignment.updated" ||
+              event.type === "thread.message.created" ||
+              event.type === "thread.message.updated" ||
+              event.type === "run.waiting_input"
+            ) {
     setSnapshot((prev) => reduceThreadSnapshot(prev, event));
   }
   if (isComputerStatusEvent(event)) {
@@ -1424,6 +1436,48 @@ function MessageView({
                 </div>
               ) : null}
             </div>
+          );
+        }
+        if (block.kind === "assignment") {
+          const running = block.status === "running" || block.status === "queued";
+          const failed = block.status === "failed";
+          const blocked = block.status === "blocked" || block.status === "awaiting_user";
+          return (
+            <button
+              key={i}
+              type="button"
+              onClick={() => onOpenBot(block.toBotId)}
+              className="w-[min(420px,90%)] rounded-[18px] border border-[#232326] bg-[#17171A] px-[18px] py-4 text-left"
+            >
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-[15px] font-medium text-[#ECECEE]">{block.title}</span>
+                <span
+                  className="rounded-full px-[11px] py-1 text-[13px]"
+                  style={{
+                    background: failed
+                      ? "rgba(230,87,7,.14)"
+                      : blocked
+                        ? "rgba(245,160,60,.14)"
+                        : running
+                          ? "rgba(106,107,245,.14)"
+                          : "rgba(48,162,75,.14)",
+                    color: failed ? "#E65707" : blocked ? "#F5A03C" : running ? "#8B8CF8" : "#4ECB71",
+                  }}
+                >
+                  {block.status === "awaiting_user"
+                    ? "待确认"
+                    : block.status === "done"
+                      ? "已交卷"
+                      : block.status}
+                </span>
+              </div>
+              <div className="mt-2 text-[13.5px] text-[#85858A]">{block.toName}</div>
+              {block.progress || block.resultSummary ? (
+                <div className="mt-2.5 text-[14.5px] leading-[1.5] text-[#A8A8AD]">
+                  {block.resultSummary || block.progress}
+                </div>
+              ) : null}
+            </button>
           );
         }
         if (block.kind === "child_bot") {
@@ -1722,6 +1776,70 @@ function CreateBotForm({
   );
 }
 
+function CrewRoster({ botId }: { botId: string }) {
+  const navigate = useNavigate();
+  const [crew, setCrew] = useState<{
+    name: string;
+    members: Array<{ botId: string; name: string; role: string; title: string }>;
+    assignments: Array<{ id: string; title: string; status: string; toName: string }>;
+  } | null>(null);
+
+  useEffect(() => {
+    void rpc.crew
+      .get({ botId })
+      .then((row) =>
+        setCrew(
+          row
+            ? {
+                name: row.name,
+                members: row.members,
+                assignments: row.assignments.map((item) => ({
+                  id: item.id,
+                  title: item.title,
+                  status: item.status,
+                  toName: item.toName,
+                })),
+              }
+            : null,
+        ),
+      )
+      .catch(() => setCrew(null));
+  }, [botId]);
+
+  if (!crew) return null;
+  return (
+    <div className="mt-5 rounded-[14px] border border-[#232326] bg-[#17171A] p-3">
+      <div className="text-[14px] font-medium text-[#ECECEE]">团队 · {crew.name}</div>
+      <ul className="mt-2 flex flex-col gap-1.5">
+        {crew.members.map((member) => (
+          <li key={member.botId}>
+            <button
+              type="button"
+              onClick={() => navigate(`/app/${member.botId}`)}
+              className="flex w-full items-center justify-between rounded-[8px] px-2 py-1.5 text-left hover:bg-[#1C1C1F]"
+            >
+              <span className="text-[13.5px] text-[#ECECEE]">{member.name}</span>
+              <span className="text-[12px] text-[#6C6C70]">
+                {member.role === "lead" ? "领导" : member.title || "工人"}
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+      {crew.assignments.length > 0 ? (
+        <ul className="mt-3 flex flex-col gap-1 border-t border-[#202023] pt-2">
+          {crew.assignments.map((row) => (
+            <li key={row.id} className="flex items-center justify-between px-2 py-1 text-[12.5px]">
+              <span className="truncate text-[#C9C9CE]">{row.title}</span>
+              <span className="text-[#6C6C70]">{row.status}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
 function BotSettings({
   bot,
   onSave,
@@ -1822,6 +1940,7 @@ function BotSettings({
         管理部署模型 →
       </button>
       <ComputerModePicker value={computerMode} onChange={setComputerMode} />
+      <CrewRoster botId={bot.id} />
       <SkillsEditor scope="bot" botId={bot.id} />
       {error ? <p className="mt-2 text-[13px] text-[#E65707]">{error}</p> : null}
       <div className="mt-5 flex flex-col items-start gap-3">

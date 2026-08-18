@@ -1,6 +1,6 @@
 # Rakazo Crew + Assignment
 
-Status: draft for implementation  
+Status: implemented through Phase 5 (2026-08-18)  
 Primary reference: CrewAI Crews + Flows  
 Date: 2026-08-18
 

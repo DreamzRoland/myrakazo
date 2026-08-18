@@ -296,6 +296,37 @@ export function applyMobileThreadEvent(
       ],
     };
   }
+  if (event.type === "assignment.updated") {
+    const assignmentId = String(event.payload?.assignmentId ?? "");
+    if (!assignmentId) return prev;
+    const streaming: MobileMessage = {
+      id: `assignment:${assignmentId}`,
+      role: "bot",
+      blocks: [
+        {
+          kind: "assignment",
+          assignmentId,
+          title: String(event.payload?.title ?? "任务"),
+          toBotId: String(event.payload?.toBotId ?? ""),
+          toName: String(event.payload?.toName ?? ""),
+          status: String(event.payload?.status ?? "queued"),
+          progress: event.payload?.progress ? String(event.payload.progress) : undefined,
+          resultSummary: event.payload?.resultSummary
+            ? String(event.payload.resultSummary)
+            : undefined,
+        },
+      ],
+    };
+    return {
+      ...prev,
+      messages: [
+        ...prev.messages.filter(
+          (message) => message.id !== streaming.id && !message.id.startsWith("progress:"),
+        ),
+        streaming,
+      ],
+    };
+  }
   if (event.type === "thread.subagent") {
     const agentId = String(event.payload?.agentId ?? event.id ?? "live");
     const streaming: MobileMessage = {

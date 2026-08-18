@@ -264,6 +264,37 @@ export const MeSchema = z.object({
 });
 export type Me = z.infer<typeof MeSchema>;
 
+export const CrewMemberSchema = z.object({
+  botId: Id,
+  name: z.string(),
+  role: z.enum(["lead", "worker"]),
+  title: z.string(),
+  computerMode: ComputerModeSchema.optional(),
+});
+
+export const CrewAssignmentSchema = z.object({
+  id: Id,
+  title: z.string(),
+  status: z.string(),
+  toBotId: Id,
+  toName: z.string(),
+  progress: z.string(),
+  resultSummary: z.string(),
+  artifacts: z.array(z.string()),
+  dependsOn: z.array(z.string()).optional(),
+});
+
+export const CrewSchema = z.object({
+  id: Id,
+  name: z.string(),
+  process: z.string(),
+  leadBotId: Id,
+  artifactRoot: z.string(),
+  members: z.array(CrewMemberSchema),
+  assignments: z.array(CrewAssignmentSchema),
+});
+export type Crew = z.infer<typeof CrewSchema>;
+
 export const ExportManifestSchema = z.object({
   version: z.literal(1),
   exportedAt: z.string(),

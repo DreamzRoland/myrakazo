@@ -149,6 +149,100 @@ export function inferScript(
     ];
   }
   if (
+    lower.includes("collect crew assignment") ||
+    lower.includes("collect crew") ||
+    prompt.includes("Collect crew assignment updates")
+  ) {
+    return [
+      {
+        assistant: "collecting crew outputs.",
+        toolCalls: [{ name: "crew.collect", args: {} }],
+        complete: true,
+      },
+    ];
+  }
+  if (lower.includes("[crew-assignment]") || lower.includes("complete this assignment")) {
+    return [
+      {
+        assistant: "finishing the assignment.",
+        toolCalls: [
+          {
+            name: "assignment.complete",
+            args: {
+              resultSummary: "done.",
+              artifacts: ["shared/crew/notes.md"],
+            },
+          },
+        ],
+        complete: true,
+      },
+    ];
+  }
+  if (lower.includes("request teammate") || lower.includes("请同事")) {
+    return [
+      {
+        assistant: "requesting a teammate.",
+        toolCalls: [
+          {
+            name: "crew.request",
+            args: {
+              to: "搜",
+              title: "补定价",
+              brief: "补第三家人民币价 [crew-assignment]",
+            },
+          },
+        ],
+        complete: true,
+      },
+    ];
+  }
+  if (lower.includes("ask the user to confirm") || lower.includes("请用户确认")) {
+    return [
+      {
+        assistant: "need your confirmation.",
+        toolCalls: [{ name: "crew.ask_user", args: { question: "Confirm the outline?" } }],
+        ask: { text: "Confirm the outline?", detail: "Reply yes to continue." },
+      },
+    ];
+  }
+  if (
+    lower.includes("组建团队") ||
+    lower.includes("雇搜和析") ||
+    lower.includes("hire scout and analyst") ||
+    (lower.includes("form a crew") && lower.includes("assign"))
+  ) {
+    return [
+      {
+        assistant: "forming the crew and assigning work.",
+        toolCalls: [
+          { name: "crew.ensure", args: { name: "竞品对照" } },
+          { name: "crew.hire", args: { name: "搜", title: "researcher" } },
+          { name: "crew.hire", args: { name: "析", title: "analyst" } },
+          {
+            name: "crew.assign",
+            args: {
+              to: "搜",
+              title: "搜集定价",
+              brief: "Gather pricing. [crew-assignment]",
+              artifacts: ["shared/crew/raw/pricing.md"],
+            },
+          },
+          {
+            name: "crew.assign",
+            args: {
+              to: "析",
+              title: "对照分析",
+              brief: "Write analysis. [crew-assignment]",
+              artifacts: ["shared/crew/analysis.md"],
+              dependsOnTitles: ["搜集定价"],
+            },
+          },
+        ],
+        complete: true,
+      },
+    ];
+  }
+  if (
     lower.includes("delete the bot named") ||
     lower.includes("delete the child bot") ||
     lower.includes("delete child")

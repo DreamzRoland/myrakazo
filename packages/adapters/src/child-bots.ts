@@ -46,6 +46,7 @@ export async function spawnBot(
     title?: string;
     instructions?: string;
     prompt?: string;
+    computerMode?: "team" | "dedicated";
   },
 ) {
   const name = input.name.trim();
@@ -68,6 +69,7 @@ export async function spawnBot(
       notifyOnFinish: true,
       parentBotId: input.spawnedBy.id,
       spawnKey: input.spawnKey,
+      computerMode: input.computerMode,
       initialMessage: {
         role: "system",
         blocks: [{ kind: "meta", text: `Created by ${input.spawnedBy.name}` }],

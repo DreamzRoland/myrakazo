@@ -43,6 +43,21 @@ describe("scripted runtime", () => {
     expect(script?.some((t) => t.toolCalls?.some((c) => c.args.name === "Scout"))).toBe(true);
   });
 
+  it("forms a crew and assigns work", () => {
+    const script = inferScript("组建团队做竞品对照，雇搜和析，分派两张单");
+    const names = script?.flatMap((turn) => turn.toolCalls?.map((call) => call.name) ?? []) ?? [];
+    expect(names).toEqual(
+      expect.arrayContaining(["crew.ensure", "crew.hire", "crew.assign"]),
+    );
+  });
+
+  it("completes a crew assignment prompt", () => {
+    const script = inferScript("Gather pricing. [crew-assignment]");
+    expect(script?.some((t) => t.toolCalls?.some((c) => c.name === "assignment.complete"))).toBe(
+      true,
+    );
+  });
+
   it("runs an in-thread subagent", () => {
     const script = inferScript("run a subagent to summarize the notes");
     expect(script?.some((t) => t.toolCalls?.some((c) => c.name === "run_subagent"))).toBe(true);

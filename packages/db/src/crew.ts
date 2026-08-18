@@ -305,6 +305,24 @@ export async function wakeLead(
   return { runId: run.id };
 }
 
+export async function unlockAssignmentsAfterUserAnswer(
+  prisma: PrismaClient,
+  jobs: JobPublisher | undefined,
+  leadBotId: string,
+  answer: string,
+) {
+  const crew = await prisma.crew.findUnique({ where: { leadBotId } });
+  if (!crew) return;
+  const waiting = await prisma.assignment.findMany({
+    where: { crewId: crew.id, status: "awaiting_user" },
+  });
+  for (const row of waiting) {
+    await applyAssignmentTransition(prisma, jobs, row.id, "unlock", {
+      resultSummary: answer.slice(0, 500),
+    });
+  }
+}
+
 export async function flushPendingLeadWake(
   prisma: PrismaClient,
   jobs: JobPublisher | undefined,

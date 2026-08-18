@@ -60,6 +60,7 @@ import {
   createRepos,
   createThreadMessage,
   IsolationError,
+  unlockAssignmentsAfterUserAnswer,
   type Prisma,
   type PrismaClient,
   parseComputerMode,
@@ -540,6 +541,52 @@ export function createRouter(deps: RouterDeps) {
         return { ok: true as const };
       }),
     },
+    crew: {
+      get: authed.crew.get.handler(async ({ context, input }) => {
+        await repos.getBot(context.actor, input.botId);
+        const crew = await deps.prisma.crew.findFirst({
+          where: {
+            workspaceId: context.actor.workspaceId,
+            userId: context.actor.userId,
+            OR: [{ leadBotId: input.botId }, { members: { some: { botId: input.botId } } }],
+          },
+          include: {
+            members: { include: { bot: { include: { computer: true } } } },
+            assignments: { include: { toBot: true }, orderBy: { createdAt: "asc" } },
+          },
+        });
+        if (!crew) return null;
+        return {
+          id: crew.id,
+          name: crew.name,
+          process: crew.process,
+          leadBotId: crew.leadBotId,
+          artifactRoot: crew.artifactRoot,
+          members: crew.members.map((member) => ({
+            botId: member.botId,
+            name: member.bot.name,
+            role: member.role === "lead" ? ("lead" as const) : ("worker" as const),
+            title: member.title,
+            computerMode:
+              member.bot.computer?.scope === "dedicated"
+                ? ("dedicated" as const)
+                : ("team" as const),
+          })),
+          assignments: crew.assignments.map((row) => ({
+            id: row.id,
+            title: row.title,
+            status: row.status,
+            toBotId: row.toBotId,
+            toName: row.toBot.name,
+            progress: row.progress,
+            resultSummary: row.resultSummary,
+            artifacts: Array.isArray(row.artifactsJson)
+              ? row.artifactsJson.filter((item): item is string => typeof item === "string")
+              : [],
+          })),
+        };
+      }),
+    },
     threads: {
       get: authed.threads.get.handler(async ({ context, input }) =>
         snapshot(deps, context.actor, input.botId),
@@ -714,6 +761,12 @@ export function createRouter(deps: RouterDeps) {
             message: "This prompt is no longer awaiting an answer",
           });
         }
+        await unlockAssignmentsAfterUserAnswer(
+          deps.prisma,
+          deps.jobs,
+          bot.id,
+          input.answer,
+        ).catch(() => undefined);
         await deps.jobs.enqueue(runContinueJob(input.runId));
         return { ok: true as const };
       }),

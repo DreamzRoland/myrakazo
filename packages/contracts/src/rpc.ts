@@ -13,6 +13,7 @@ import {
   CustomProviderSchema,
   DeploymentSettingsSchema,
   ExportManifestSchema,
+  CrewSchema,
   MemoryDocumentSchema,
   MeSchema,
   ModelCredentialSchema,
@@ -140,6 +141,9 @@ export const appContract = {
     remove: oc
       .input(z.object({ botId: Id, deleteMemories: z.boolean().default(false) }))
       .output(z.object({ ok: z.literal(true) })),
+  },
+  crew: {
+    get: oc.input(botId).output(CrewSchema.nullable()),
   },
   threads: {
     get: oc.input(z.object({ botId: Id })).output(ThreadSnapshotSchema),

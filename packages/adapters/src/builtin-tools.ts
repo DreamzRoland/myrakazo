@@ -5,6 +5,20 @@ export const DELEGATION_TOOL_NAMES = new Set([
   "spawn_bot",
   "archive_bot",
   "delete_bot",
+  "crew.ensure",
+  "crew.list",
+  "crew.hire",
+  "crew.assign",
+  "crew.follow_up",
+  "crew.cancel",
+  "crew.collect",
+  "crew.ask_user",
+  "crew.request",
+  "assignment.current",
+  "assignment.update",
+  "assignment.complete",
+  "assignment.fail",
+  "assignment.block",
 ]);
 
 export const builtinAgentTools: ConnectorTool[] = [
@@ -193,6 +207,152 @@ export const builtinAgentTools: ConnectorTool[] = [
         },
       },
       required: ["confirm_name"],
+    },
+  },
+  {
+    name: "crew.ensure",
+    description:
+      "Create this bot's crew if missing and enroll yourself as lead. Use before hiring or assigning.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        process: { type: "string", enum: ["hierarchical", "sequential"] },
+      },
+    },
+  },
+  {
+    name: "crew.list",
+    description: "List crew members and assignment statuses.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "crew.hire",
+    description:
+      "Hire a worker bot into this crew (spawn + enroll). Defaults to a dedicated computer so workers can run in parallel.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        title: { type: "string" },
+        instructions: { type: "string" },
+        computerMode: { type: "string", enum: ["dedicated", "team"] },
+      },
+      required: ["name"],
+    },
+  },
+  {
+    name: "crew.assign",
+    description:
+      "Create an assignment for a worker (bot id, name, or title). Optional dependsOn / dependsOnTitles wait until those assignments are done.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        to: { type: "string" },
+        title: { type: "string" },
+        brief: { type: "string" },
+        acceptance: { type: "string" },
+        artifacts: { type: "array", items: { type: "string" } },
+        dependsOn: { type: "array", items: { type: "string" } },
+        dependsOnTitles: { type: "array", items: { type: "string" } },
+      },
+      required: ["to", "title", "brief"],
+    },
+  },
+  {
+    name: "crew.follow_up",
+    description: "Send a follow-up assignment to the same worker as an existing assignment.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        assignmentId: { type: "string" },
+        brief: { type: "string" },
+      },
+      required: ["assignmentId", "brief"],
+    },
+  },
+  {
+    name: "crew.cancel",
+    description: "Cancel an assignment.",
+    inputSchema: {
+      type: "object",
+      properties: { assignmentId: { type: "string" } },
+      required: ["assignmentId"],
+    },
+  },
+  {
+    name: "crew.collect",
+    description: "Return current assignment outputs. Does not wait; the runtime wakes you when work finishes.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "crew.ask_user",
+    description: "Pause for the user to confirm something on the lead thread (human_feedback).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        question: { type: "string" },
+        assignmentId: { type: "string" },
+      },
+      required: ["question"],
+    },
+  },
+  {
+    name: "crew.request",
+    description:
+      "Worker-only: create a lead-visible child assignment for a teammate. Not a private message.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        to: { type: "string" },
+        title: { type: "string" },
+        brief: { type: "string" },
+      },
+      required: ["to", "title", "brief"],
+    },
+  },
+  {
+    name: "assignment.current",
+    description: "Worker-only: return the active assignment for this run.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "assignment.update",
+    description: "Worker-only: publish progress on the current assignment.",
+    inputSchema: {
+      type: "object",
+      properties: { progress: { type: "string" } },
+      required: ["progress"],
+    },
+  },
+  {
+    name: "assignment.complete",
+    description: "Worker-only: mark the current assignment done. artifacts must stay under shared/crew/.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        resultSummary: { type: "string" },
+        artifacts: { type: "array", items: { type: "string" } },
+      },
+      required: ["resultSummary"],
+    },
+  },
+  {
+    name: "assignment.fail",
+    description: "Worker-only: fail the current assignment.",
+    inputSchema: {
+      type: "object",
+      properties: { error: { type: "string" } },
+      required: ["error"],
+    },
+  },
+  {
+    name: "assignment.block",
+    description: "Worker-only: block the current assignment and wake the lead.",
+    inputSchema: {
+      type: "object",
+      properties: { reason: { type: "string" } },
+      required: ["reason"],
     },
   },
   {

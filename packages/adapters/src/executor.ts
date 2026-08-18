@@ -32,6 +32,7 @@ import {
 } from "@rakazo/db";
 import { builtinAgentTools } from "./builtin-tools.js";
 import { archiveSpawnedBot, spawnBot } from "./child-bots.js";
+import { allowCrewTool, applyCrewTool, crewRole } from "./crew-tools.js";
 import { collectLogIds } from "./composio-connector.js";
 import { scheduleComputerSleep } from "./computer-idle.js";
 import {
@@ -78,6 +79,9 @@ const READ_ONLY_AGENT_TOOLS = new Set([
   "read_file",
   "request_takeover",
   "run_subagent",
+  "crew.list",
+  "crew.collect",
+  "assignment.current",
 ]);
 const MAX_MODEL_FILE_BYTES = 250_000;
 const MAX_AGENT_HISTORY_MESSAGES = 200;
@@ -383,9 +387,11 @@ export function createRunExecutor(deps: ExecutorDeps) {
         const skillsPrompt = formatSkillsForSandbox(loadedSkills);
         const graphical =
           computer.kind !== "desktop" && deps.sandbox.describe().capabilities.graphical;
-        const builtins = graphical
+        const role = await crewRole(deps.prisma, bot.id);
+        const builtins = (graphical
           ? builtinAgentTools
-          : builtinAgentTools.filter((tool) => !GRAPHICAL_AGENT_TOOLS.has(tool.name));
+          : builtinAgentTools.filter((tool) => !GRAPHICAL_AGENT_TOOLS.has(tool.name))
+        ).filter((tool) => allowCrewTool(role, tool.name));
         const tools = [
           ...builtins,
           ...discovered.filter(
@@ -431,7 +437,13 @@ export function createRunExecutor(deps: ExecutorDeps) {
             if (applied.effect.status === "completed") {
               return applied.effect.result ?? { duplicate: true };
             }
-            if (name !== "spawn_bot" && name !== "archive_bot" && name !== "delete_bot") {
+            if (
+              name !== "spawn_bot" &&
+              name !== "archive_bot" &&
+              name !== "delete_bot" &&
+              name !== "crew.hire" &&
+              name !== "crew.assign"
+            ) {
               throw new Error(`tool ${name} has an earlier execution with an uncertain outcome`);
             }
           }
@@ -603,6 +615,20 @@ export function createRunExecutor(deps: ExecutorDeps) {
             return finish({ ok: true });
           }
           if (name === "request_takeover") return { ok: true };
+          if (name.startsWith("crew.") || name.startsWith("assignment.")) {
+            return finish(
+              await applyCrewTool(deps, {
+                botId: bot.id,
+                botName: bot.name,
+                workspaceId: bot.workspaceId,
+                userId: run.userId,
+                runId,
+                executionId,
+                name,
+                args,
+              }),
+            );
+          }
           if (name === "run_subagent") {
             return {
               ok: true,

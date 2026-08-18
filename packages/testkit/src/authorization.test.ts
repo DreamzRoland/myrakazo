@@ -68,6 +68,7 @@ describeWithDatabase("API authorization and resource isolation", () => {
       ["bots/archive", { botId: "missing-bot" }],
       ["bots/restore", { botId: "missing-bot" }],
       ["bots/remove", { botId: "missing-bot" }],
+      ["crew/get", { botId: "missing-bot" }],
       ["threads/get", { botId: "missing-bot" }],
       ["threads/messages", { botId: "missing-bot", before: 1 }],
       ["threads/subscribe", { botId: "missing-bot", cursor: -1 }],
@@ -245,6 +246,7 @@ describeWithDatabase("API authorization and resource isolation", () => {
       ["routines/create", routineInput(ownerBot.id)],
       ["artifacts/list", { botId: ownerBot.id }],
       ["export/bot", { botId: ownerBot.id }],
+      ["crew/get", { botId: ownerBot.id }],
     ];
     await Promise.all(
       botIdCalls.map(([procedure, input]) => expectDenied(app, intruder, procedure, input)),

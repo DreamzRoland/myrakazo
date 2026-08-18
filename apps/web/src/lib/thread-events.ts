@@ -10,6 +10,7 @@ import {
   prependThreadHistoryPage,
   progressMessageId,
   progressMessageText,
+  assignmentBlockFromPayload,
   subagentBlockFromPayload,
 } from "@rakazo/core";
 
@@ -66,6 +67,24 @@ export function reduceThreadSnapshot(
     };
     const without = prev.messages.filter((message) => !message.id.startsWith("progress:"));
     return { ...prev, cursor: event.seq, messages: [...without, streaming] };
+  }
+  if (event.type === "assignment.updated") {
+    const block = assignmentBlockFromPayload(event.payload);
+    if (!block.assignmentId) return { ...prev, cursor: event.seq };
+    const next: ThreadMessage = {
+      id: `assignment:${block.assignmentId}`,
+      threadId: event.threadId,
+      seq: event.seq,
+      role: "bot",
+      blocks: [block],
+      runId: event.runId,
+      createdAt: event.createdAt,
+    };
+    const without = prev.messages.filter(
+      (message) => message.id !== next.id && !message.id.startsWith("progress:"),
+    );
+    const progress = prev.messages.filter((message) => message.id.startsWith("progress:"));
+    return { ...prev, cursor: event.seq, messages: [...without, next, ...progress] };
   }
   if (event.type === "thread.subagent") {
     const block = subagentBlockFromPayload(event.payload);

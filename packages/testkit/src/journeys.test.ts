@@ -702,6 +702,125 @@ describeJourneys("required product journeys", () => {
     expect(await rpc<Bot[]>(app, cookie, "bots/list")).toHaveLength(before);
   });
 
+  it("15: a lead bot hires workers, assigns work, and collects results", async () => {
+    const cookie = await signup(app, `crew-j-${stamp}@rakazo.test`, "Crew");
+    const chief = await rpc<Bot>(app, cookie, "bots/create", {
+      name: "Chief",
+      title: "",
+      description: "",
+      instructions: "",
+      notifyOnFinish: true,
+    });
+    const before = (await rpc<Bot[]>(app, cookie, "bots/list")).length;
+    await sendAndWait(app, cookie, chief.id, "组建团队做竞品对照，雇搜和析，分派两张单");
+    const listed = await rpc<Bot[]>(app, cookie, "bots/list");
+    const scout = listed.find((bot) => bot.name === "搜");
+    const analyst = listed.find((bot) => bot.name === "析");
+    expect(scout).toBeTruthy();
+    expect(analyst).toBeTruthy();
+    expect(listed.length).toBe(before + 2);
+    expect(scout?.computerMode).toBe("dedicated");
+    await waitFor(
+      app,
+      cookie,
+      scout!.id,
+      (s) => !s.run || ["completed", "failed", "cancelled"].includes(s.run.status),
+      40_000,
+    );
+    await waitFor(
+      app,
+      cookie,
+      analyst!.id,
+      (s) => !s.run || ["completed", "failed", "cancelled"].includes(s.run.status),
+      40_000,
+    );
+    await waitFor(
+      app,
+      cookie,
+      chief.id,
+      (s) => {
+        const blob = JSON.stringify(s.messages);
+        return blob.includes("搜集定价") && blob.includes("对照分析") && blob.includes("done");
+      },
+      40_000,
+    );
+    const crew = await rpc<{
+      assignments: Array<{ status: string; title: string }>;
+      members: Array<{ role: string }>;
+    } | null>(app, cookie, "crew/get", { botId: chief.id });
+    expect(crew).toBeTruthy();
+    expect(crew!.members.some((member) => member.role === "lead")).toBe(true);
+    expect(crew!.assignments).toHaveLength(2);
+    expect(crew!.assignments.every((row) => row.status === "done")).toBe(true);
+    const workerCrew = await rpc<{ id: string } | null>(app, cookie, "crew/get", {
+      botId: scout!.id,
+    });
+    expect(workerCrew?.id).toBe(crew!.id);
+  });
+
+  it("16: lead ask_user pauses for confirmation and worker request stays on assignments", async () => {
+    const cookie = await signup(app, `crew-ask-${stamp}@rakazo.test`, "CrewAsk");
+    const chief = await rpc<Bot>(app, cookie, "bots/create", {
+      name: "Chief",
+      title: "",
+      description: "",
+      instructions: "",
+      notifyOnFinish: true,
+    });
+    await rpc(app, cookie, "threads/send", { botId: chief.id, text: "请用户确认大纲" });
+    const waiting = await waitFor(
+      app,
+      cookie,
+      chief.id,
+      (s) => s.run?.status === "waiting_input",
+      20_000,
+    );
+    const askMessage = waiting.messages.find((message) =>
+      message.blocks.some((block) => (block as { kind?: string }).kind === "ask"),
+    );
+    expect(askMessage?.id).toBeTruthy();
+    expect(waiting.run?.id).toBeTruthy();
+    await rpc(app, cookie, "threads/answer", {
+      botId: chief.id,
+      runId: waiting.run!.id,
+      messageId: askMessage!.id,
+      answer: "yes",
+    });
+    await waitFor(
+      app,
+      cookie,
+      chief.id,
+      (s) => !s.run || ["completed", "failed", "cancelled"].includes(s.run.status),
+    );
+  });
+
+  it("17: worker request creates a lead-visible child assignment", async () => {
+    const cookie = await signup(app, `crew-req-${stamp}@rakazo.test`, "CrewReq");
+    const chief = await rpc<Bot>(app, cookie, "bots/create", {
+      name: "Chief",
+      title: "",
+      description: "",
+      instructions: "",
+      notifyOnFinish: true,
+    });
+    await sendAndWait(app, cookie, chief.id, "组建团队做竞品对照，雇搜和析，分派两张单");
+    const listed = await rpc<Bot[]>(app, cookie, "bots/list");
+    const analyst = listed.find((bot) => bot.name === "析");
+    expect(analyst).toBeTruthy();
+    await waitFor(
+      app,
+      cookie,
+      analyst!.id,
+      (s) => !s.run || ["completed", "failed", "cancelled"].includes(s.run.status),
+      40_000,
+    );
+    await sendAndWait(app, cookie, analyst!.id, "请同事补定价");
+    const crew = await rpc<{
+      assignments: Array<{ title: string; status: string }>;
+    } | null>(app, cookie, "crew/get", { botId: chief.id });
+    expect(crew?.assignments.some((row) => row.title === "补定价")).toBe(true);
+  });
+
   it("11: compose backup docs and dump tooling exist", async () => {
     expect(existsSync(path.resolve("docs/self-host.md"))).toBe(true);
     expect(existsSync(path.resolve("infra/compose/docker-compose.yml"))).toBe(true);
@@ -906,8 +1025,8 @@ type Bot = {
   parentBotId?: string | null;
 };
 type Snap = {
-  messages: Array<{ seq: number; blocks: unknown[] }>;
-  run: { status: string } | null;
+  messages: Array<{ id?: string; seq: number; blocks: unknown[] }>;
+  run: { id?: string; status: string } | null;
 };
 
 async function signup(app: App, email: string, name: string) {
@@ -962,10 +1081,16 @@ async function sendAndWait(app: App, cookie: string, botId: string, text: string
   );
 }
 
-async function waitFor(app: App, cookie: string, botId: string, pred: (snap: Snap) => boolean) {
+async function waitFor(
+  app: App,
+  cookie: string,
+  botId: string,
+  pred: (snap: Snap) => boolean,
+  timeoutMs = 20_000,
+) {
   const start = Date.now();
   let last: Snap | null = null;
-  while (Date.now() - start < 20_000) {
+  while (Date.now() - start < timeoutMs) {
     last = await rpc<Snap>(app, cookie, "threads/get", { botId });
     if (pred(last)) return last;
     await new Promise((r) => setTimeout(r, 100));
