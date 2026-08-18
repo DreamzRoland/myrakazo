@@ -865,6 +865,8 @@ export function createRunExecutor(deps: ExecutorDeps) {
                 "spawn_bot creates a lasting regular bot (own chat, computer, memory) that appears in the user's bot list. If the user asked to create a bot, call spawn_bot once and stop. Do not run_subagent to demo it.",
                 "run_subagent is a short helper inside this turn only. It is not a bot, has no thread, and does not show in the list. Use it for parallel work you will summarize here.",
                 "archive_bot safely archives a bot this bot created, and only that bot. Use it when the user asks to remove that bot or when it is finished and unused. The user can restore it or permanently delete it later. confirm_name must exactly match its name.",
+                "If the user wants a team of bots to split work: crew.ensure, then crew.hire for each specialist (dedicated computer), then crew.assign with title/brief/acceptance. Do not only spawn_bot for team work. When woken to collect, call crew.collect and summarize to the user. Use crew.ask_user when the user must approve a plan.",
+                "If you are a worker with an assignment: read assignment.current, do the work, write artifacts under shared/crew/, then assignment.complete. To ask a teammate for help, crew.request — never invent a private chat. assignment.update for progress; assignment.fail or assignment.block if you cannot finish.",
                 pluginLine,
                 skillsPrompt || undefined,
                 "Never print API keys, access tokens, or secret values. Prefer tools over claiming you already did the work.",
