@@ -101,6 +101,8 @@ model Organization {
   notificationPreferences NotificationPreference[]
   computers   Computer[]
   externalEffects ExternalEffect[]
+  crews       Crew[]
+  assignments Assignment[]
 
   @@unique([slug])
   @@map("organization")
@@ -210,6 +212,10 @@ model Bot {
   usageRecords   UsageRecord[]
   tasks          Task[]
   runs           Run[]
+  crewLed        Crew?     @relation("CrewLead")
+  crewMemberships CrewMember[] @relation("CrewMembership")
+  assignmentsFrom Assignment[] @relation("AssignmentFrom")
+  assignmentsTo   Assignment[] @relation("AssignmentTo")
 
   @@index([workspaceId, userId, archivedAt, pinned, updatedAt])
   @@index([computerId])
@@ -586,4 +592,77 @@ model Secret {
 
   @@index([userId, workspaceId])
   @@map("secrets")
+}
+
+model Crew {
+  id           String   @id @default(cuid())
+  workspaceId  String
+  workspace    Organization @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  userId       String
+  leadBotId    String   @unique
+  leadBot      Bot      @relation("CrewLead", fields: [leadBotId], references: [id], onDelete: Cascade)
+  name         String
+  process      String   @default("hierarchical")
+  stateJson    Json     @default("{}")
+  pendingWake  Boolean  @default(false)
+  artifactRoot String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  members      CrewMember[]
+  assignments  Assignment[]
+
+  @@index([workspaceId, userId])
+  @@map("crews")
+}
+
+model CrewMember {
+  id        String   @id @default(cuid())
+  crewId    String
+  crew      Crew     @relation(fields: [crewId], references: [id], onDelete: Cascade)
+  botId     String
+  bot       Bot      @relation("CrewMembership", fields: [botId], references: [id], onDelete: Cascade)
+  role      String
+  title     String   @default("")
+  hiredHow  String
+  createdAt DateTime @default(now())
+
+  @@unique([crewId, botId])
+  @@index([botId])
+  @@map("crew_members")
+}
+
+model Assignment {
+  id                  String   @id @default(cuid())
+  crewId              String
+  crew                Crew     @relation(fields: [crewId], references: [id], onDelete: Cascade)
+  workspaceId         String
+  workspace           Organization @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  userId              String
+  fromBotId           String
+  fromBot             Bot      @relation("AssignmentFrom", fields: [fromBotId], references: [id], onDelete: Cascade)
+  toBotId             String
+  toBot               Bot      @relation("AssignmentTo", fields: [toBotId], references: [id], onDelete: Cascade)
+  parentAssignmentId  String?
+  parent              Assignment?  @relation("AssignmentTree", fields: [parentAssignmentId], references: [id], onDelete: SetNull)
+  children            Assignment[] @relation("AssignmentTree")
+  dependsOnJson       Json     @default("[]")
+  title               String
+  brief               String
+  acceptance          String   @default("")
+  artifactsJson       Json     @default("[]")
+  status              String
+  progress            String   @default("")
+  resultSummary       String   @default("")
+  error               String?
+  runId               String?
+  leadMessageId       String?
+  workerMessageId     String?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+  completedAt         DateTime?
+
+  @@index([crewId, status])
+  @@index([toBotId, status])
+  @@index([runId])
+  @@map("assignments")
 }

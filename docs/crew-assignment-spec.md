@@ -6,6 +6,18 @@ Date: 2026-08-18
 
 This document is the plan and spec. Do not start Phase 1 until the acceptance table in §8 is agreed.
 
+Git archives (local repo `C:\\Users\\host\\rakazo`, no remote):
+
+| Tag | Meaning |
+|---|---|
+| `archive/baseline-pre-crew` | Settings overlay tree before crew work |
+| `archive/crew-p1` | Persistence + wakeLead |
+| `archive/crew-p2` | Tools + scripted journey |
+| `archive/crew-p3` | Deps, dedicated computer, UI |
+| `archive/crew-p4` | Worker request + human gate |
+
+Rollback: `git switch -c recover archive/<tag>` or `git reset --hard archive/<tag>` (destructive). `.env` and `data/` are not in git.
+
 ---
 
 ## 1. Goal

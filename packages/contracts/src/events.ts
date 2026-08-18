@@ -32,6 +32,7 @@ export const ProductEventType = z.enum([
   "bot.spawned",
   "bot.archived",
   "bot.deleted",
+  "assignment.updated",
 ]);
 export type ProductEventType = z.infer<typeof ProductEventType>;
 
@@ -86,6 +87,26 @@ export const MessageBlock = z.discriminatedUnion("kind", [
     name: z.string(),
     title: z.string().optional(),
     status: z.enum(["created", "archived", "deleted"]),
+  }),
+  z.object({
+    kind: z.literal("assignment"),
+    assignmentId: z.string(),
+    crewId: z.string(),
+    title: z.string(),
+    toBotId: z.string(),
+    toName: z.string(),
+    status: z.enum([
+      "queued",
+      "running",
+      "blocked",
+      "awaiting_user",
+      "done",
+      "failed",
+      "cancelled",
+    ]),
+    progress: z.string().optional(),
+    resultSummary: z.string().optional(),
+    artifacts: z.array(z.string()).optional(),
   }),
 ]);
 export type MessageBlock = z.infer<typeof MessageBlock>;

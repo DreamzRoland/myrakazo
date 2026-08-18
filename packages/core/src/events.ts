@@ -28,6 +28,10 @@ export function projectMessages(
           durableSubagents.add(block.agentId);
           liveSubagents.delete(block.agentId);
         }
+        if (block.kind === "assignment") {
+          durableSubagents.add(`assignment:${block.assignmentId}`);
+          liveSubagents.delete(`assignment:${block.assignmentId}`);
+        }
       }
       messages.push({
         id: (payload.messageId as string) ?? event.id,
@@ -38,6 +42,21 @@ export function projectMessages(
         runId: event.runId ?? undefined,
         createdAt,
       });
+      continue;
+    }
+    if (event.type === "thread.message.updated") {
+      const messageId = String(payload.messageId ?? "");
+      const blocks = (payload.blocks as MessageBlock[]) ?? [];
+      const index = messages.findIndex((message) => message.id === messageId);
+      if (index >= 0) {
+        messages[index] = { ...messages[index]!, blocks, seq: event.seq };
+      }
+      for (const block of blocks) {
+        if (block.kind === "assignment") {
+          durableSubagents.add(`assignment:${block.assignmentId}`);
+          liveSubagents.delete(`assignment:${block.assignmentId}`);
+        }
+      }
       continue;
     }
     if (event.type === "thread.progress") {
@@ -72,6 +91,21 @@ export function projectMessages(
       });
       continue;
     }
+    if (event.type === "assignment.updated") {
+      const block = assignmentBlockFromPayload(payload);
+      if (block.assignmentId) {
+        liveSubagents.set(`assignment:${block.assignmentId}`, {
+          id: `assignment:${block.assignmentId}`,
+          threadId: event.threadId,
+          seq: event.seq,
+          role: "bot",
+          blocks: [block],
+          runId: event.runId ?? undefined,
+          createdAt,
+        });
+      }
+      continue;
+    }
     if (
       event.type === "run.completed" ||
       event.type === "run.failed" ||
@@ -96,6 +130,37 @@ export function progressMessageText(
   return typeof payload?.delta === "string"
     ? previousText + payload.delta
     : String(payload?.text ?? "");
+}
+
+export function assignmentBlockFromPayload(
+  payload: Record<string, unknown>,
+): Extract<MessageBlock, { kind: "assignment" }> {
+  const status = payload.status;
+  const allowed = [
+    "queued",
+    "running",
+    "blocked",
+    "awaiting_user",
+    "done",
+    "failed",
+    "cancelled",
+  ] as const;
+  return {
+    kind: "assignment",
+    assignmentId: String(payload.assignmentId ?? ""),
+    crewId: String(payload.crewId ?? ""),
+    title: String(payload.title ?? "任务"),
+    toBotId: String(payload.toBotId ?? ""),
+    toName: String(payload.toName ?? ""),
+    status: allowed.includes(status as (typeof allowed)[number])
+      ? (status as (typeof allowed)[number])
+      : "queued",
+    progress: payload.progress ? String(payload.progress) : undefined,
+    resultSummary: payload.resultSummary ? String(payload.resultSummary) : undefined,
+    artifacts: Array.isArray(payload.artifacts)
+      ? payload.artifacts.filter((item): item is string => typeof item === "string")
+      : undefined,
+  };
 }
 
 export function subagentBlockFromPayload(

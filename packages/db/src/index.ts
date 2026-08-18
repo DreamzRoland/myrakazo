@@ -1,5 +1,7 @@
+export * from "./assignment-state.js";
 export * from "./client.js";
 export * from "./computers.js";
+export * from "./crew.js";
 export * from "./events.js";
 export * from "./messages.js";
 export * from "./repos.js";

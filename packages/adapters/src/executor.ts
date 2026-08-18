@@ -24,6 +24,8 @@ import {
 } from "@rakazo/core";
 import {
   createThreadMessage,
+  flushPendingLeadWake,
+  onAssignmentRunFinalized,
   type PrismaClient,
   parseComputerMode,
   type ThreadEvents,
@@ -1098,7 +1100,7 @@ export function createRunExecutor(deps: ExecutorDeps) {
             blocks: [{ kind: "text", text }],
           });
           if (!completed) return;
-          if (bot.notifyOnFinish) {
+          if (bot.notifyOnFinish && run.trigger !== "assignment") {
             await notifyRun(deps, run, {
               kind: "completion",
               title: `${bot.name} finished`,
@@ -1107,6 +1109,7 @@ export function createRunExecutor(deps: ExecutorDeps) {
               threadId: thread.id,
             });
           }
+          await afterAssignmentRun(deps, run.id, "completed", text.slice(0, 180));
         } catch (error) {
           if (!terminalCheckpointComplete) {
             await checkpointAndRecordComputerWorkspace(
@@ -1133,7 +1136,7 @@ export function createRunExecutor(deps: ExecutorDeps) {
             error: message,
           });
           if (!failed) return;
-          if (bot.notifyOnFinish) {
+          if (bot.notifyOnFinish && run.trigger !== "assignment") {
             await notifyRun(deps, run, {
               kind: "failure",
               title: `${bot.name} failed`,
@@ -1142,6 +1145,7 @@ export function createRunExecutor(deps: ExecutorDeps) {
               threadId: thread.id,
             });
           }
+          await afterAssignmentRun(deps, run.id, "failed", message.slice(0, 180));
         }
       } catch (setupError) {
         const computerBusy = setupError instanceof ComputerBusyError;
@@ -1195,6 +1199,21 @@ export function createRunExecutor(deps: ExecutorDeps) {
       }
     },
   };
+}
+
+async function afterAssignmentRun(
+  deps: ExecutorDeps,
+  runId: string,
+  outcome: "completed" | "failed",
+  summary: string,
+) {
+  await onAssignmentRunFinalized(deps.prisma, deps.jobs, { runId, outcome, summary }).catch(
+    () => undefined,
+  );
+  const run = await deps.prisma.run.findUnique({ where: { id: runId }, select: { botId: true } });
+  if (run) {
+    await flushPendingLeadWake(deps.prisma, deps.jobs, run.botId).catch(() => undefined);
+  }
 }
 
 async function notifyRun(
