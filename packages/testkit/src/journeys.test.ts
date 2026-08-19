@@ -980,9 +980,7 @@ describeJourneys("required product journeys", () => {
     const waiting = await waitFor(app, cookie, bot.id, (s) => s.run?.status === "waiting_input");
     const before = (await rpc<Bot>(app, cookie, "bots/get", { botId: bot.id })).instructions;
     expect(before).not.toMatch(/Be concise and prefer files/);
-    const askMessage = waiting.messages.find((message) =>
-      message.blocks.some((block) => (block as { kind?: string }).kind === "ask"),
-    );
+    const askMessage = openAskMessage(waiting.messages);
     await rpc(app, cookie, "threads/answer", {
       botId: bot.id,
       runId: waiting.run!.id,
@@ -999,9 +997,7 @@ describeJourneys("required product journeys", () => {
 
     await rpc(app, cookie, "threads/send", { botId: bot.id, text: "请更新人设，先问我确认" });
     const waitingYes = await waitFor(app, cookie, bot.id, (s) => s.run?.status === "waiting_input");
-    const askYes = waitingYes.messages.find((message) =>
-      message.blocks.some((block) => (block as { kind?: string }).kind === "ask"),
-    );
+    const askYes = openAskMessage(waitingYes.messages);
     await rpc(app, cookie, "threads/answer", {
       botId: bot.id,
       runId: waitingYes.run!.id,
@@ -1277,6 +1273,21 @@ type Snap = {
   messages: Array<{ id?: string; seq: number; blocks: unknown[] }>;
   run: { id?: string; status: string } | null;
 };
+
+function openAskMessage(messages: Snap["messages"]) {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (
+      message.blocks.some((block) => {
+        const item = block as { kind?: string; status?: string };
+        return item.kind === "ask" && item.status !== "answered";
+      })
+    ) {
+      return message;
+    }
+  }
+  return undefined;
+}
 
 async function toolNames(
   db: { event: { findMany: Function } },
