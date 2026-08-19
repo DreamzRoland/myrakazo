@@ -82,6 +82,23 @@ export class FakeSandboxProvider implements SandboxProvider {
       return;
     }
     const cmd = request.argv.join(" ");
+    const scriptArg = request.argv.find((item) =>
+      /\.(py|js|sh)$/i.test(item) || item.includes("TODO_FAIL"),
+    );
+    const scriptPath = scriptArg
+      ? normalizeWorkspacePath(
+          scriptArg.includes("/") || scriptArg.includes("\\")
+            ? scriptArg
+            : `${request.cwd ? `${request.cwd}/` : ""}${scriptArg}`,
+        )
+      : "";
+    const scriptFile = scriptPath ? box.files.get(scriptPath) : undefined;
+    const scriptText = scriptFile ? new TextDecoder().decode(scriptFile.content) : "";
+    if (scriptText.includes("TODO_FAIL")) {
+      yield { type: "stderr", data: "TODO_FAIL: script is not ready\n" };
+      yield { type: "exit", code: 1 };
+      return;
+    }
     if (request.argv[0] === "echo") {
       yield { type: "stdout", data: `${request.argv.slice(1).join(" ")}\n` };
     } else if (cmd.startsWith("cat ")) {

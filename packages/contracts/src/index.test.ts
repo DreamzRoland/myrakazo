@@ -19,6 +19,7 @@ describe("contracts", () => {
     expect(appContract.notifications.registerPush).toBeTruthy();
     expect(ProductEventType.options).toContain("thread.message.created");
     expect(ProductEventType.options).toContain("thread.subagent");
-    expect(ProductEventType.options).toContain("bot.spawned");
+    expect(ProductEventType.options).toContain("assignment.updated");
+    expect(ProductEventType.options).toContain("run.todo");
   });
 });

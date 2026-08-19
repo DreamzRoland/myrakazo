@@ -821,6 +821,255 @@ describeJourneys("required product journeys", () => {
     expect(crew?.assignments.some((row) => row.title === "补定价")).toBe(true);
   });
 
+  it("18: research writes a plan with search tools and never the computer", async () => {
+    const cookie = await signup(app, `agent-18-${stamp}@rakazo.test`, "Agent18");
+    const bot = await rpc<Bot>(app, cookie, "bots/create", {
+      name: "Chief",
+      title: "",
+      description: "",
+      instructions: "",
+      notifyOnFinish: true,
+    });
+    const drafted = await rpc<{ runId: string }>(app, cookie, "threads/send", {
+      botId: bot.id,
+      text: "写一份竞品对照方案到文件 notes/plan.md",
+    });
+    await waitFor(
+      app,
+      cookie,
+      bot.id,
+      (s) => !s.run || ["completed", "failed", "cancelled"].includes(s.run.status),
+    );
+    expect(await toolNames(prisma, drafted.runId)).toContain("write_file");
+    expect(await toolNames(prisma, drafted.runId)).not.toEqual(
+      expect.arrayContaining(["computer_observe", "computer_act"]),
+    );
+
+    const sent = await rpc<{ runId: string }>(app, cookie, "threads/send", {
+      botId: bot.id,
+      text: "检索主题 X 并写方案到 notes/plan.md",
+    });
+    const snap = await waitFor(
+      app,
+      cookie,
+      bot.id,
+      (s) => !s.run || ["completed", "failed", "cancelled"].includes(s.run.status),
+    );
+    const names = await toolNames(prisma, sent.runId);
+    expect(names).toEqual(
+      expect.arrayContaining(["web_search", "fetch_url", "todo_write", "write_file"]),
+    );
+    expect(names).not.toEqual(expect.arrayContaining(["computer_observe", "computer_act"]));
+    expect(JSON.stringify(snap.messages)).toMatch(/检索|todo|待办/);
+    const file = await rpc<{ content: string }>(app, cookie, "computer/readFile", {
+      botId: bot.id,
+      path: "notes/plan.md",
+    });
+    expect(file.content).toMatch(/方案/);
+  });
+
+  it("19: pending todos cannot complete silently", async () => {
+    const cookie = await signup(app, `agent-19-${stamp}@rakazo.test`, "Agent19");
+    const bot = await rpc<Bot>(app, cookie, "bots/create", {
+      name: "Chief",
+      title: "",
+      description: "",
+      instructions: "",
+      notifyOnFinish: true,
+    });
+    const snap = await sendAndWait(app, cookie, bot.id, "结束时留下待办，不要续跑");
+    const blob = JSON.stringify(snap.messages);
+    expect(blob).toMatch(/已阻塞|未清/);
+    expect(blob).toMatch(/未做|待办/);
+  });
+
+  it("20: write, run, edit, and rerun a home script", async () => {
+    const cookie = await signup(app, `agent-20-${stamp}@rakazo.test`, "Agent20");
+    const bot = await rpc<Bot>(app, cookie, "bots/create", {
+      name: "Chief",
+      title: "",
+      description: "",
+      instructions: "",
+      notifyOnFinish: true,
+    });
+    const sent = await rpc<{ runId: string }>(app, cookie, "threads/send", {
+      botId: bot.id,
+      text: "写 tools/sum.py 对两列 csv 求和并运行",
+    });
+    await waitFor(
+      app,
+      cookie,
+      bot.id,
+      (s) => !s.run || ["completed", "failed", "cancelled"].includes(s.run.status),
+    );
+    const names = await toolNames(prisma, sent.runId);
+    expect(names.filter((name) => name === "run_script").length).toBeGreaterThanOrEqual(2);
+    expect(names).toContain("edit_file");
+    expect(names).not.toContain("computer_act");
+    const script = await rpc<{ content: string }>(app, cookie, "computer/readFile", {
+      botId: bot.id,
+      path: "tools/sum.py",
+    });
+    expect(script.content).not.toMatch(/TODO_FAIL/);
+  });
+
+  it("21: a created skill is used on the next turn", async () => {
+    const cookie = await signup(app, `agent-21-${stamp}@rakazo.test`, "Agent21");
+    const bot = await rpc<Bot>(app, cookie, "bots/create", {
+      name: "Chief",
+      title: "",
+      description: "",
+      instructions: "",
+      notifyOnFinish: true,
+    });
+    const first = await rpc<{ runId: string }>(app, cookie, "threads/send", {
+      botId: bot.id,
+      text: "沉淀一个检索技能",
+    });
+    await waitFor(
+      app,
+      cookie,
+      bot.id,
+      (s) => !s.run || ["completed", "failed", "cancelled"].includes(s.run.status),
+    );
+    const created = await toolNames(prisma, first.runId);
+    expect(created).toEqual(expect.arrayContaining(["create_skill", "list_skills", "reflect"]));
+    const second = await rpc<{ runId: string }>(app, cookie, "threads/send", {
+      botId: bot.id,
+      text: "再用上次技能检索主题 X",
+    });
+    await waitFor(
+      app,
+      cookie,
+      bot.id,
+      (s) => !s.run || ["completed", "failed", "cancelled"].includes(s.run.status),
+    );
+    expect(await toolNames(prisma, second.runId)).toEqual(
+      expect.arrayContaining(["read_file", "web_search"]),
+    );
+  });
+
+  it("22: registered scripts and confirmed instruction patches persist", async () => {
+    const cookie = await signup(app, `agent-22-${stamp}@rakazo.test`, "Agent22");
+    const bot = await rpc<Bot>(app, cookie, "bots/create", {
+      name: "Chief",
+      title: "",
+      description: "",
+      instructions: "",
+      notifyOnFinish: true,
+    });
+    await sendAndWait(app, cookie, bot.id, "注册家目录脚本 tools/echo.sh");
+    const catalog = await rpc<{ content: string }>(app, cookie, "computer/readFile", {
+      botId: bot.id,
+      path: "TOOLS.md",
+    });
+    expect(catalog.content).toMatch(/echo-tool/);
+    const ran = await rpc<{ runId: string }>(app, cookie, "threads/send", {
+      botId: bot.id,
+      text: "运行已注册脚本 echo-tool",
+    });
+    await waitFor(
+      app,
+      cookie,
+      bot.id,
+      (s) => !s.run || ["completed", "failed", "cancelled"].includes(s.run.status),
+    );
+    expect(await toolNames(prisma, ran.runId)).toContain("run_script");
+
+    await rpc(app, cookie, "threads/send", { botId: bot.id, text: "请更新人设，先问我确认" });
+    const waiting = await waitFor(app, cookie, bot.id, (s) => s.run?.status === "waiting_input");
+    const before = (await rpc<Bot>(app, cookie, "bots/get", { botId: bot.id })).instructions;
+    expect(before).not.toMatch(/Be concise and prefer files/);
+    const askMessage = waiting.messages.find((message) =>
+      message.blocks.some((block) => (block as { kind?: string }).kind === "ask"),
+    );
+    await rpc(app, cookie, "threads/answer", {
+      botId: bot.id,
+      runId: waiting.run!.id,
+      messageId: askMessage!.id,
+      answer: "no",
+    });
+    await waitFor(
+      app,
+      cookie,
+      bot.id,
+      (s) => !s.run || ["completed", "failed", "cancelled"].includes(s.run.status),
+    );
+    expect((await rpc<Bot>(app, cookie, "bots/get", { botId: bot.id })).instructions).toBe(before);
+
+    await rpc(app, cookie, "threads/send", { botId: bot.id, text: "请更新人设，先问我确认" });
+    const waitingYes = await waitFor(app, cookie, bot.id, (s) => s.run?.status === "waiting_input");
+    const askYes = waitingYes.messages.find((message) =>
+      message.blocks.some((block) => (block as { kind?: string }).kind === "ask"),
+    );
+    await rpc(app, cookie, "threads/answer", {
+      botId: bot.id,
+      runId: waitingYes.run!.id,
+      messageId: askYes!.id,
+      answer: "yes",
+    });
+    await waitFor(
+      app,
+      cookie,
+      bot.id,
+      (s) => !s.run || ["completed", "failed", "cancelled"].includes(s.run.status),
+    );
+    expect((await rpc<Bot>(app, cookie, "bots/get", { botId: bot.id })).instructions).toMatch(
+      /Be concise and prefer files/,
+    );
+  });
+
+  it("23: unfinished todos continue at most three times and stop cancels the rest", async () => {
+    const cookie = await signup(app, `agent-23-${stamp}@rakazo.test`, "Agent23");
+    const bot = await rpc<Bot>(app, cookie, "bots/create", {
+      name: "Chief",
+      title: "",
+      description: "",
+      instructions: "",
+      notifyOnFinish: true,
+    });
+    await rpc(app, cookie, "threads/send", { botId: bot.id, text: "未完成待办请继续" });
+    const capped = await waitFor(
+      app,
+      cookie,
+      bot.id,
+      (s) =>
+        JSON.stringify(s.messages).includes("已达待办续跑上限") &&
+        (!s.run || ["completed", "failed", "cancelled"].includes(s.run.status)),
+      40_000,
+    );
+    expect(JSON.stringify(capped.messages)).toMatch(/已达待办续跑上限/);
+    const continues = await prisma.run.findMany({
+      where: { botId: bot.id, trigger: "todo_continue" },
+    });
+    expect(continues).toHaveLength(3);
+
+    const stopper = await rpc<Bot>(app, cookie, "bots/create", {
+      name: "Stopper",
+      title: "",
+      description: "",
+      instructions: "",
+      notifyOnFinish: true,
+    });
+    await rpc(app, cookie, "threads/send", { botId: stopper.id, text: "未完成待办请继续" });
+    await waitFor(
+      app,
+      cookie,
+      stopper.id,
+      (s) => !s.run || ["completed", "failed", "cancelled"].includes(s.run.status),
+    );
+    await rpc(app, cookie, "threads/stop", { botId: stopper.id });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const leftover = await prisma.run.findMany({
+      where: {
+        botId: stopper.id,
+        trigger: "todo_continue",
+        status: { in: ["queued", "leased", "running"] },
+      },
+    });
+    expect(leftover).toHaveLength(0);
+  });
+
   it("11: compose backup docs and dump tooling exist", async () => {
     expect(existsSync(path.resolve("docs/self-host.md"))).toBe(true);
     expect(existsSync(path.resolve("infra/compose/docker-compose.yml"))).toBe(true);
@@ -1028,6 +1277,22 @@ type Snap = {
   messages: Array<{ id?: string; seq: number; blocks: unknown[] }>;
   run: { id?: string; status: string } | null;
 };
+
+async function toolNames(
+  db: { event: { findMany: Function } },
+  runId: string,
+): Promise<string[]> {
+  const events = await db.event.findMany({
+    where: { runId, type: "agent.tool.called" },
+    orderBy: { seq: "asc" },
+  });
+  return events
+    .map((event: { payload: unknown }) => {
+      const payload = event.payload as { name?: string };
+      return payload.name;
+    })
+    .filter((name: string | undefined): name is string => Boolean(name));
+}
 
 async function signup(app: App, email: string, name: string) {
   const res = await app.request("/api/auth/sign-up/email", {

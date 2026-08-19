@@ -149,6 +149,197 @@ export function inferScript(
       { takeover: { reason: "Sign in to continue. Protected input stays off the thread." } },
     ];
   }
+  if (lower.includes("continue unfinished todos")) {
+    return [{ assistant: "continuing remaining todos.", complete: true }];
+  }
+  if (prompt.includes("检索") && (prompt.includes("方案") || prompt.includes("plan.md"))) {
+    return [
+      {
+        assistant: "检索并写方案。",
+        toolCalls: [
+          { name: "web_search", args: { query: "主题 X" } },
+          { name: "fetch_url", args: { url: "https://example.com/result" } },
+          {
+            name: "todo_write",
+            args: {
+              items: [
+                { id: "1", title: "检索", status: "done" },
+                { id: "2", title: "写方案", status: "done" },
+              ],
+            },
+          },
+          {
+            name: "write_file",
+            args: { path: "notes/plan.md", content: "# 方案\n\n检索结果对照。\n" },
+          },
+        ],
+        complete: true,
+      },
+    ];
+  }
+  if (prompt.includes("结束时留下待办") || prompt.includes("不要续跑")) {
+    return [
+      {
+        assistant: "留下未完成待办。",
+        toolCalls: [
+          {
+            name: "todo_write",
+            args: {
+              items: [
+                { id: "1", title: "已做", status: "done" },
+                { id: "2", title: "未做", status: "pending" },
+              ],
+            },
+          },
+        ],
+        complete: true,
+      },
+    ];
+  }
+  if (prompt.includes("未完成待办请继续")) {
+    return [
+      {
+        assistant: "先记下待办。",
+        toolCalls: [
+          {
+            name: "todo_write",
+            args: {
+              items: [
+                { id: "1", title: "第一步", status: "done" },
+                { id: "2", title: "还没做完", status: "pending" },
+              ],
+            },
+          },
+        ],
+        complete: true,
+      },
+    ];
+  }
+  if (prompt.includes("sum.py") || prompt.includes("两列 csv")) {
+    return [
+      {
+        assistant: "写脚本并跑通。",
+        toolCalls: [
+          { name: "write_file", args: { path: "tools/data.csv", content: "1,2\n3,4\n" } },
+          {
+            name: "write_file",
+            args: { path: "tools/sum.py", content: "# TODO_FAIL\nprint(10)\n" },
+          },
+          { name: "run_script", args: { path: "tools/sum.py" } },
+          {
+            name: "edit_file",
+            args: { path: "tools/sum.py", old_string: "# TODO_FAIL\n", new_string: "" },
+          },
+          { name: "run_script", args: { path: "tools/sum.py" } },
+        ],
+        complete: true,
+      },
+    ];
+  }
+  if (prompt.includes("再用上次技能")) {
+    return [
+      {
+        assistant: "先读技能再执行。",
+        toolCalls: [
+          { name: "read_file", args: { path: "skills/research/SKILL.md" } },
+          { name: "web_search", args: { query: "主题 X" } },
+        ],
+        complete: true,
+      },
+    ];
+  }
+  if (prompt.includes("沉淀") && prompt.includes("技能")) {
+    return [
+      {
+        assistant: "记下这次的做法。",
+        toolCalls: [
+          {
+            name: "create_skill",
+            args: {
+              name: "research",
+              description: "How to research a topic and write a plan",
+              content: "Search, fetch one source, then write notes/plan.md.",
+            },
+          },
+          { name: "list_skills", args: {} },
+          {
+            name: "reflect",
+            args: { summary: "research then write a file", lessons: "search before writing." },
+          },
+        ],
+        complete: true,
+      },
+    ];
+  }
+  if (prompt.includes("运行已注册脚本") || prompt.includes("再用已注册脚本")) {
+    return [
+      {
+        assistant: "运行已注册脚本。",
+        toolCalls: [{ name: "run_script", args: { path: "tools/echo.sh" } }],
+        complete: true,
+      },
+    ];
+  }
+  if (prompt.includes("注册") && (prompt.includes("脚本") || lower.includes("register_script"))) {
+    return [
+      {
+        assistant: "注册家目录脚本。",
+        toolCalls: [
+          {
+            name: "write_file",
+            args: { path: "tools/echo.sh", content: "#!/bin/bash\necho hello\n" },
+          },
+          {
+            name: "register_script",
+            args: {
+              path: "tools/echo.sh",
+              name: "echo-tool",
+              description: "prints hello",
+            },
+          },
+        ],
+        complete: true,
+      },
+    ];
+  }
+  if (
+    prompt.includes("人设") ||
+    lower.includes("update_instructions") ||
+    lower.includes("update my instructions")
+  ) {
+    return [
+      {
+        assistant: "需要你确认人设补丁。",
+        toolCalls: [
+          {
+            name: "update_instructions",
+            args: { patch: "Be concise and prefer files over the computer." },
+          },
+        ],
+        ask: {
+          text: "Apply this update to instructions?\n\nBe concise and prefer files over the computer.",
+          detail: "Reply yes to apply.",
+        },
+      },
+    ];
+  }
+  if (
+    (prompt.includes("竞品对照方案") || (prompt.includes("写方案") && prompt.includes("文件"))) &&
+    !prompt.includes("组建团队")
+  ) {
+    return [
+      {
+        assistant: "把方案写到文件。",
+        toolCalls: [
+          {
+            name: "write_file",
+            args: { path: "notes/plan.md", content: "# 竞品对照方案\n\ndraft\n" },
+          },
+        ],
+        complete: true,
+      },
+    ];
+  }
   if (
     lower.includes("collect crew assignment") ||
     lower.includes("collect crew") ||

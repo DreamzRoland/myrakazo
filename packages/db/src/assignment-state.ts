@@ -66,5 +66,5 @@ export function assignmentEventFromRunOutcome(outcome: "completed" | "failed"): 
 }
 
 export function shouldNotifyUserForRun(trigger: string): boolean {
-  return trigger !== "assignment";
+  return trigger !== "assignment" && trigger !== "todo_continue";
 }

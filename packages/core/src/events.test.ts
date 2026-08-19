@@ -61,6 +61,25 @@ describe("projectMessages", () => {
     expect(messages[0]?.blocks[0]).toEqual({ kind: "text", text: "Lisbon" });
   });
 
+  it("keeps a live todo card until a durable todo message arrives", () => {
+    const live = projectMessages([
+      {
+        id: "e1",
+        threadId: "t1",
+        seq: 0,
+        type: "run.todo",
+        runId: "r1",
+        payload: {
+          kind: "todo",
+          runId: "r1",
+          items: [{ id: "1", title: "检索", status: "pending" }],
+        },
+        createdAt: "2026-01-01T00:00:01.000Z",
+      },
+    ]);
+    expect(live[0]?.blocks[0]).toMatchObject({ kind: "todo", items: [{ id: "1", title: "检索" }] });
+  });
+
   it("keeps live subagent cards until a durable subagent message arrives", () => {
     const live = projectMessages([
       {

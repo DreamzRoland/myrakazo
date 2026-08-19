@@ -12,6 +12,7 @@ import {
   progressMessageText,
   assignmentBlockFromPayload,
   subagentBlockFromPayload,
+  todoBlockFromPayload,
 } from "@rakazo/core";
 
 const computerStates: ReadonlySet<unknown> = new Set<ComputerStatus["state"]>([
@@ -86,6 +87,24 @@ export function reduceThreadSnapshot(
     const progress = prev.messages.filter((message) => message.id.startsWith("progress:"));
     return { ...prev, cursor: event.seq, messages: [...without, next, ...progress] };
   }
+  if (event.type === "run.todo") {
+    const block = todoBlockFromPayload(event.payload, event.runId);
+    if (!block.runId) return { ...prev, cursor: event.seq };
+    const next: ThreadMessage = {
+      id: `todo:${block.runId}`,
+      threadId: event.threadId,
+      seq: event.seq,
+      role: "bot",
+      blocks: [block],
+      runId: event.runId,
+      createdAt: event.createdAt,
+    };
+    const without = prev.messages.filter(
+      (message) => message.id !== next.id && !message.id.startsWith("progress:"),
+    );
+    const progress = prev.messages.filter((message) => message.id.startsWith("progress:"));
+    return { ...prev, cursor: event.seq, messages: [...without, next, ...progress] };
+  }
   if (event.type === "thread.subagent") {
     const block = subagentBlockFromPayload(event.payload);
     const next: ThreadMessage = {
@@ -118,11 +137,17 @@ export function reduceThreadSnapshot(
     const replacedSubagentIds = new Set(
       blocks.filter((block) => block.kind === "subagent").map((block) => block.agentId),
     );
+    const replacedTodoIds = new Set(
+      blocks
+        .filter((block) => block.kind === "todo")
+        .map((block) => `todo:${block.runId}`),
+    );
     const without = prev.messages.filter(
       (message) =>
         message.id !== next.id &&
         !message.id.startsWith("progress:") &&
-        !replacedSubagent(message, replacedSubagentIds),
+        !replacedSubagent(message, replacedSubagentIds) &&
+        !replacedTodoIds.has(message.id),
     );
     return { ...prev, cursor: event.seq, messages: [...without, next] };
   }

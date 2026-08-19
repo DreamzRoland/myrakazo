@@ -156,6 +156,8 @@ model DeploymentSettings {
   customLlmContext               Int?
   customLlmMaxTokens             Int?
   customProvidersJson            String?
+  allowBotSelfSkills             Boolean  @default(true)
+  allowInstructionPatch          Boolean  @default(true)
   createdAt                      DateTime @default(now())
   updatedAt                      DateTime @updatedAt
 
@@ -331,6 +333,7 @@ model Run {
   leaseFence    Int       @default(0)
   leaseExpiresAt DateTime?
   checkpoint    String?
+  agentState    Json      @default("{}")
   clientNonce   String?
   startedAt     DateTime?
   completedAt   DateTime?

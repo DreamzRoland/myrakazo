@@ -28,6 +28,7 @@ import {
   onAssignmentRunFinalized,
   type PrismaClient,
   parseComputerMode,
+  shouldNotifyUserForRun,
   type ThreadEvents,
 } from "@rakazo/db";
 import { builtinAgentTools } from "./builtin-tools.js";
@@ -59,6 +60,22 @@ import {
   renderSkillMarkdown,
   writeBotSkill,
 } from "./bot-skills.js";
+import {
+  DEFAULT_SPAWN_AND_CREW_LINES,
+  buildAgentInstructions,
+} from "./agent-instructions.js";
+import {
+  MAX_AGENT_TOOL_CALLS,
+  MAX_TODO_CONTINUES,
+  blockPendingTodos,
+  enqueueTodoContinue,
+  parseAgentState,
+  pendingTodos,
+  persistAgentState,
+  shouldSkipTodoContinue,
+} from "./agent-state.js";
+import { createFetchUrl } from "./fetch-url.js";
+import { applyGeneralAgentTool, loadToolsCatalog } from "./general-agent-tools.js";
 import { loadAgentMemoryContext } from "./memory-context.js";
 import { findCustomProvider } from "./model-probe.js";
 import { parseCustomProvidersJson } from "./pi-custom-provider.js";
@@ -70,6 +87,7 @@ import {
   serializeModelSecret,
 } from "./pi-oauth.js";
 import { inferScript } from "./scripted-runtime.js";
+import { createSearchProvider, type SearchProvider } from "./search-provider.js";
 import type { EncryptedSecretStore } from "./secrets.js";
 
 const modelCredentialLocks = new Map<string, Promise<void>>();
@@ -82,6 +100,11 @@ const READ_ONLY_AGENT_TOOLS = new Set([
   "crew.list",
   "crew.collect",
   "assignment.current",
+  "web_search",
+  "fetch_url",
+  "glob_files",
+  "grep_files",
+  "list_skills",
 ]);
 const MAX_MODEL_FILE_BYTES = 250_000;
 const MAX_AGENT_HISTORY_MESSAGES = 200;
@@ -106,6 +129,8 @@ export interface ExecutorDeps {
   dataDir?: string;
   notifications?: NotificationProvider;
   jobs: JobPublisher;
+  search?: SearchProvider;
+  fetchUrl?: (url: string) => Promise<unknown>;
 }
 
 export async function deferFutureRoutine(
@@ -119,6 +144,8 @@ export async function deferFutureRoutine(
 }
 
 export function createRunExecutor(deps: ExecutorDeps) {
+  const search = deps.search ?? createSearchProvider();
+  const fetchUrl = deps.fetchUrl ?? createFetchUrl();
   return {
     async wakeRoutine(routineId: string, scheduledFor: string) {
       const scheduledAt = new Date(scheduledFor);
@@ -384,7 +411,6 @@ export function createRunExecutor(deps: ExecutorDeps) {
             context,
           );
         }
-        const skillsPrompt = formatSkillsForSandbox(loadedSkills);
         const graphical =
           computer.kind !== "desktop" && deps.sandbox.describe().capabilities.graphical;
         const role = await crewRole(deps.prisma, bot.id);
@@ -398,19 +424,43 @@ export function createRunExecutor(deps: ExecutorDeps) {
             (tool) => !builtinAgentTools.some((builtin) => builtin.name === tool.name),
           ),
         ];
-        const computerInstruction = graphical
-          ? "You have a persistent computer. Use computer_observe and computer_act for its visible desktop, including browsers and installed applications. Use open_path and launch_app to open graphical files, URLs, and applications. Use the file tools and shell for precise filesystem and terminal work. Another user may interact with the same desktop while you run, so re-observe when it may have changed."
-          : "You have a persistent sandbox filesystem and shell. This backend does not provide model-visible graphical control, so use the file tools and shell.";
         const workspaceInstruction =
           computerMode === "team"
             ? `Your Team Computer home is ${teamBotWorkspaceDirectory(bot.id)}. Relative file paths and shell working directories start there. Put intentionally shared work under shared/. Other bots' folders are visible under bots/; treat them as their working areas.`
             : "This entire computer workspace is your private home. Relative file paths and shell working directories start at its root.";
+        const pluginLine =
+          connectedPlugins.length > 0
+            ? `Connected plugins: ${connectedPlugins.map((row) => `${row.displayName} (${row.provider})`).join(", ")}. Use those plugin tools when the user asks about those apps.`
+            : "No plugins are connected yet.";
+        const allowBotSelfSkills = settings?.allowBotSelfSkills !== false;
+        const allowInstructionPatch = settings?.allowInstructionPatch !== false;
+        const agentState = parseAgentState(run.agentState);
+        if (shouldSkipTodoContinue(agentState, task.prompt)) agentState.skipContinue = true;
+        await persistAgentState(deps.prisma, runId, agentState);
+        const toolsCatalog = await loadToolsCatalog({
+          sandbox: deps.sandbox,
+          computer,
+          computerMode,
+          botId: bot.id,
+          context,
+        });
+        const instructions = buildAgentInstructions({
+          botIdentity: bot.instructions || `${bot.name}: ${bot.title}\n${bot.description}`,
+          memoryContext: memoryContext ? redactSecrets(memoryContext, runSecrets) : undefined,
+          graphical,
+          workspaceInstruction,
+          pluginLine,
+          skillsPrompt: formatSkillsForSandbox(loadedSkills) || undefined,
+          toolsCatalog: toolsCatalog || undefined,
+          extraLines: DEFAULT_SPAWN_AND_CREW_LINES,
+        });
 
         let assembled = "";
         let pendingProgress = "";
         let lastProgressAt = 0;
         let lastComputerFrameId: string | undefined;
         let terminalCheckpointComplete = false;
+        let toolCallCount = 0;
         const progressRedactor = createStreamingRedactor(runSecrets);
         const scripted = deps.runtime.describe().capabilities.scripted;
         const script = scripted
@@ -425,11 +475,40 @@ export function createRunExecutor(deps: ExecutorDeps) {
           return result;
         };
 
+        const generalCtx = {
+          prisma: deps.prisma,
+          events: deps.events,
+          sandbox: deps.sandbox,
+          memory: deps.memory,
+          search,
+          fetchUrl,
+          computer,
+          computerMode,
+          botId: bot.id,
+          botName: bot.name,
+          workspaceId: run.workspaceId,
+          userId: run.userId,
+          threadId: thread.id,
+          runId,
+          dataDir: deps.dataDir ?? "./data",
+          context,
+          agentState,
+          loadedSkills,
+          allowBotSelfSkills,
+          allowInstructionPatch,
+          runSandboxCommand: (argv: string[], cwd: string | undefined) =>
+            runSandboxCommand(deps.sandbox, computer, argv, cwd, context),
+        };
+
         const applyTool = async (
           name: string,
           args: Record<string, unknown>,
           executionId: string,
         ) => {
+          toolCallCount += 1;
+          if (toolCallCount > MAX_AGENT_TOOL_CALLS) {
+            throw new Error(`MAX_AGENT_TOOL_CALLS (${MAX_AGENT_TOOL_CALLS}) exceeded`);
+          }
           const applied = READ_ONLY_AGENT_TOOLS.has(name)
             ? undefined
             : await recordEffect(deps, run, name, executionId, args);
@@ -535,6 +614,7 @@ export function createRunExecutor(deps: ExecutorDeps) {
               },
               context,
             );
+            agentState.usedWrite = true;
             return finish({ ok: true, path: filePath });
           }
           if (name === "shell") {
@@ -676,9 +756,8 @@ export function createRunExecutor(deps: ExecutorDeps) {
             return spawned;
           }
           if (name === "list_skills") {
-            const skills = await loadBotSkills(deps.dataDir ?? "./data", bot.id);
             return finish({
-              skills: skills.map((skill) => ({
+              skills: loadedSkills.map((skill) => ({
                 name: skill.name,
                 description: skill.description,
                 scope: skill.scope,
@@ -687,6 +766,9 @@ export function createRunExecutor(deps: ExecutorDeps) {
             });
           }
           if (name === "create_skill") {
+            if (!allowBotSelfSkills) {
+              return finish({ error: "self-improvement is disabled" });
+            }
             const scope = String(args.scope ?? "bot") === "deployment" ? "deployment" : "bot";
             if (scope === "deployment") {
               const settings = await deps.prisma.deploymentSettings.findUnique({
@@ -769,6 +851,9 @@ export function createRunExecutor(deps: ExecutorDeps) {
                 },
               });
             }
+            if (!loadedSkills.some((skill) => skill.name === written.name && skill.scope === scope)) {
+              loadedSkills.unshift(written);
+            }
             return finish({
               ok: true,
               name: written.name,
@@ -817,6 +902,8 @@ export function createRunExecutor(deps: ExecutorDeps) {
             }
             return archived;
           }
+          const general = await applyGeneralAgentTool(generalCtx, name, args);
+          if (general !== undefined) return finish(general);
           if (deps.connector) {
             let result: unknown = { error: `unknown tool ${name}` };
             for await (const event of deps.connector.execute(
@@ -844,11 +931,6 @@ export function createRunExecutor(deps: ExecutorDeps) {
           return finish({ error: `unknown tool ${name}` });
         };
 
-        const pluginLine =
-          connectedPlugins.length > 0
-            ? `Connected plugins: ${connectedPlugins.map((row) => `${row.displayName} (${row.provider})`).join(", ")}. Use those plugin tools when the user asks about those apps.`
-            : "No plugins are connected yet.";
-
         try {
           for await (const event of deps.runtime.run(
             {
@@ -856,23 +938,7 @@ export function createRunExecutor(deps: ExecutorDeps) {
               threadId: thread.id,
               runId,
               prompt: task.prompt,
-              instructions: [
-                bot.instructions || `${bot.name}: ${bot.title}\n${bot.description}`,
-                memoryContext ? redactSecrets(memoryContext, runSecrets) : undefined,
-                `${computerInstruction} Use remember for durable facts. Use request_takeover when the user must provide protected input or human judgment. Use destination_write only for connected destination records.`,
-                workspaceInstruction,
-                "A bot and a subagent are different. Never use both for the same request.",
-                "spawn_bot creates a lasting regular bot (own chat, computer, memory) that appears in the user's bot list. If the user asked to create a bot, call spawn_bot once and stop. Do not run_subagent to demo it.",
-                "run_subagent is a short helper inside this turn only. It is not a bot, has no thread, and does not show in the list. Use it for parallel work you will summarize here.",
-                "archive_bot safely archives a bot this bot created, and only that bot. Use it when the user asks to remove that bot or when it is finished and unused. The user can restore it or permanently delete it later. confirm_name must exactly match its name.",
-                "If the user wants a team of bots to split work: crew.ensure, then crew.hire for each specialist (dedicated computer), then crew.assign with title/brief/acceptance. Do not only spawn_bot for team work. When woken to collect, call crew.collect and summarize to the user. Use crew.ask_user when the user must approve a plan.",
-                "If you are a worker with an assignment: read assignment.current, do the work, write artifacts under shared/crew/, then assignment.complete. To ask a teammate for help, crew.request — never invent a private chat. assignment.update for progress; assignment.fail or assignment.block if you cannot finish.",
-                pluginLine,
-                skillsPrompt || undefined,
-                "Never print API keys, access tokens, or secret values. Prefer tools over claiming you already did the work.",
-              ]
-                .filter((instruction): instruction is string => Boolean(instruction))
-                .join("\n\n"),
+              instructions,
               history,
               tools,
               model: {
@@ -1110,10 +1176,30 @@ export function createRunExecutor(deps: ExecutorDeps) {
           await checkpointAndRecordComputerWorkspace(deps, storedComputer, computer, context);
           terminalCheckpointComplete = true;
 
-          const text = redactSecrets(assembled || "done.", runSecrets);
+          let text = redactSecrets(assembled || "done.", runSecrets);
+          if ((agentState.usedSearch || agentState.usedWrite) && !agentState.reflected) {
+            text = `${text}\n\n(未调用 reflect；本轮经验未写入 LESSONS。)`;
+          }
           if (containsSecret(text, runSecrets)) {
             throw new Error("refusing to persist a secret in the thread");
           }
+          if (pendingTodos(agentState).length) {
+            if (agentState.skipContinue || agentState.continueCount >= MAX_TODO_CONTINUES) {
+              const note =
+                agentState.continueCount >= MAX_TODO_CONTINUES
+                  ? "已达待办续跑上限"
+                  : "模型在待办未清时结束";
+              const blocked = blockPendingTodos(agentState, note);
+              agentState.todos = blocked.todos;
+              agentState.todoNote = blocked.todoNote;
+              await applyGeneralAgentTool(generalCtx, "todo_write", {
+                items: agentState.todos,
+                note,
+              });
+              text = `${text}\n\n${note}`;
+            }
+          }
+          await persistAgentState(deps.prisma, runId, agentState);
           if (!(await renewRunLease(deps, runId, workerId, fence))) return;
           const completed = await deps.events.finalizeRun({
             workspaceId: run.workspaceId,
@@ -1128,7 +1214,19 @@ export function createRunExecutor(deps: ExecutorDeps) {
             blocks: [{ kind: "text", text }],
           });
           if (!completed) return;
-          if (bot.notifyOnFinish && run.trigger !== "assignment") {
+          if (
+            pendingTodos(agentState).length &&
+            !agentState.skipContinue &&
+            agentState.continueCount < MAX_TODO_CONTINUES
+          ) {
+            await enqueueTodoContinue({
+              prisma: deps.prisma,
+              jobs: deps.jobs,
+              run,
+              state: agentState,
+            });
+          }
+          if (bot.notifyOnFinish && shouldNotifyUserForRun(run.trigger)) {
             await notifyRun(deps, run, {
               kind: "completion",
               title: `${bot.name} finished`,
@@ -1164,7 +1262,7 @@ export function createRunExecutor(deps: ExecutorDeps) {
             error: message,
           });
           if (!failed) return;
-          if (bot.notifyOnFinish && run.trigger !== "assignment") {
+          if (bot.notifyOnFinish && shouldNotifyUserForRun(run.trigger)) {
             await notifyRun(deps, run, {
               kind: "failure",
               title: `${bot.name} failed`,

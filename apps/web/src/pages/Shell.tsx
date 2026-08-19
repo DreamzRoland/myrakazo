@@ -1345,6 +1345,7 @@ function applyThreadEvent(
               event.type === "thread.progress" ||
               event.type === "thread.subagent" ||
               event.type === "assignment.updated" ||
+              event.type === "run.todo" ||
               event.type === "thread.message.created" ||
               event.type === "thread.message.updated" ||
               event.type === "run.waiting_input"
@@ -1434,6 +1435,54 @@ function MessageView({
                     {block.result || block.progress || ""}
                   </ChatMarkdown>
                 </div>
+              ) : null}
+            </div>
+          );
+        }
+        if (block.kind === "todo") {
+          return (
+            <div
+              key={i}
+              className="w-[min(420px,90%)] rounded-[18px] border border-[#232326] bg-[#17171A] px-[18px] py-4"
+            >
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-[15px] font-medium text-[#ECECEE]">待办</span>
+                <span className="text-[13px] text-[#85858A]">
+                  {block.items.filter((item) => item.status === "done").length}/{block.items.length}
+                </span>
+              </div>
+              <ul className="mt-2 space-y-1.5 text-[14.5px] text-[#DFDFE2]">
+                {block.items.map((item) => (
+                  <li key={item.id} className="flex items-start justify-between gap-3">
+                    <span>{item.title}</span>
+                    <span
+                      className="shrink-0 rounded-full px-[11px] py-0.5 text-[13px]"
+                      style={{
+                        background:
+                          item.status === "done"
+                            ? "rgba(48,162,75,.14)"
+                            : item.status === "blocked"
+                              ? "rgba(245,160,60,.14)"
+                              : "rgba(106,107,245,.14)",
+                        color:
+                          item.status === "done"
+                            ? "#4ECB71"
+                            : item.status === "blocked"
+                              ? "#F5A03C"
+                              : "#8B8CF8",
+                      }}
+                    >
+                      {item.status === "done"
+                        ? "已完成"
+                        : item.status === "blocked"
+                          ? "已阻塞"
+                          : "待办"}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              {block.note ? (
+                <div className="mt-2.5 text-[13.5px] leading-[1.5] text-[#A8A8AD]">{block.note}</div>
               ) : null}
             </div>
           );

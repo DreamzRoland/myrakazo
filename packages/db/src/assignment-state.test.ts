@@ -42,6 +42,7 @@ describe("applyAssignmentEvent", () => {
 
   it("suppresses user push for assignment-triggered runs", () => {
     expect(shouldNotifyUserForRun("assignment")).toBe(false);
+    expect(shouldNotifyUserForRun("todo_continue")).toBe(false);
     expect(shouldNotifyUserForRun("user")).toBe(true);
     expect(shouldNotifyUserForRun("spawn")).toBe(true);
   });

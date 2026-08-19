@@ -149,6 +149,36 @@ describe("thread event reduction", () => {
     expect(next?.messages[1]?.blocks).toEqual([completedBlock]);
   });
 
+  it("upserts a live todo card and drops it when a durable todo message arrives", () => {
+    const first = reduceThreadSnapshot(
+      snapshot([]),
+      event({
+        type: "run.todo",
+        seq: 6,
+        payload: {
+          kind: "todo",
+          runId: "run-1",
+          items: [{ id: "1", title: "检索", status: "pending" }],
+        },
+      }),
+    );
+    expect(first?.messages[0]?.id).toBe("todo:run-1");
+    const durable = {
+      kind: "todo" as const,
+      runId: "run-1",
+      items: [{ id: "1", title: "检索", status: "done" as const }],
+    };
+    const next = reduceThreadSnapshot(
+      first,
+      event({
+        type: "thread.message.created",
+        seq: 7,
+        payload: { messageId: "todo-msg", role: "bot", blocks: [durable] },
+      }),
+    );
+    expect(next?.messages.map((item) => item.id)).toEqual(["todo-msg"]);
+  });
+
   it("applies the durable waiting-input run transition without a refresh", () => {
     const initial: ThreadSnapshot = {
       ...snapshot([]),

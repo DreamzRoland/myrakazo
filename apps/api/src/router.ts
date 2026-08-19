@@ -13,6 +13,7 @@ import {
 } from "@rakazo/adapter-kit";
 import {
   acquireComputerExecutionLease,
+  applyInstructionPatchAfterAnswer,
   archiveBot,
   type ComposioConnector,
   ComputerBusyError,
@@ -761,6 +762,11 @@ export function createRouter(deps: RouterDeps) {
             message: "This prompt is no longer awaiting an answer",
           });
         }
+        await applyInstructionPatchAfterAnswer(deps.prisma, {
+          botId: bot.id,
+          runId: input.runId,
+          answer: input.answer,
+        }).catch(() => undefined);
         await unlockAssignmentsAfterUserAnswer(
           deps.prisma,
           deps.jobs,

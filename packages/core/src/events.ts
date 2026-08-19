@@ -32,6 +32,10 @@ export function projectMessages(
           durableSubagents.add(`assignment:${block.assignmentId}`);
           liveSubagents.delete(`assignment:${block.assignmentId}`);
         }
+        if (block.kind === "todo") {
+          durableSubagents.add(`todo:${block.runId}`);
+          liveSubagents.delete(`todo:${block.runId}`);
+        }
       }
       messages.push({
         id: (payload.messageId as string) ?? event.id,
@@ -55,6 +59,10 @@ export function projectMessages(
         if (block.kind === "assignment") {
           durableSubagents.add(`assignment:${block.assignmentId}`);
           liveSubagents.delete(`assignment:${block.assignmentId}`);
+        }
+        if (block.kind === "todo") {
+          durableSubagents.add(`todo:${block.runId}`);
+          liveSubagents.delete(`todo:${block.runId}`);
         }
       }
       continue;
@@ -96,6 +104,22 @@ export function projectMessages(
       if (block.assignmentId) {
         liveSubagents.set(`assignment:${block.assignmentId}`, {
           id: `assignment:${block.assignmentId}`,
+          threadId: event.threadId,
+          seq: event.seq,
+          role: "bot",
+          blocks: [block],
+          runId: event.runId ?? undefined,
+          createdAt,
+        });
+      }
+      continue;
+    }
+    if (event.type === "run.todo") {
+      const block = todoBlockFromPayload(payload, event.runId);
+      if (durableSubagents.has(`todo:${block.runId}`)) continue;
+      if (block.runId) {
+        liveSubagents.set(`todo:${block.runId}`, {
+          id: `todo:${block.runId}`,
           threadId: event.threadId,
           seq: event.seq,
           role: "bot",
@@ -160,6 +184,30 @@ export function assignmentBlockFromPayload(
     artifacts: Array.isArray(payload.artifacts)
       ? payload.artifacts.filter((item): item is string => typeof item === "string")
       : undefined,
+  };
+}
+
+export function todoBlockFromPayload(
+  payload: Record<string, unknown>,
+  runId?: string | null,
+): Extract<MessageBlock, { kind: "todo" }> {
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  return {
+    kind: "todo",
+    runId: String(payload.runId ?? runId ?? ""),
+    note: payload.note ? String(payload.note) : undefined,
+    items: items
+      .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+      .map((item) => {
+        const status: "pending" | "done" | "blocked" =
+          item.status === "done" || item.status === "blocked" ? item.status : "pending";
+        return {
+          id: String(item.id ?? ""),
+          title: String(item.title ?? ""),
+          status,
+        };
+      })
+      .filter((item) => item.id && item.title),
   };
 }
 

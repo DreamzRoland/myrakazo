@@ -10,6 +10,7 @@ import type {
   ConnectorTool,
 } from "@rakazo/adapter-kit";
 import { builtinAgentTools, DELEGATION_TOOL_NAMES } from "./builtin-tools.js";
+import { defaultSystemPrompt } from "./agent-instructions.js";
 import {
   buildCustomProviders,
   customProvidersFromEnv,
@@ -143,11 +144,9 @@ export class PiAgentRuntime implements AgentRuntime {
           getApiKey: async () => apiKey,
           transformContext: async (messages) => pruneComputerScreenshotContext(messages),
           initialState: {
-            systemPrompt:
-              request.instructions ||
-              (toolDefs.some((tool) => tool.name === "computer_observe")
-                ? "You are a Rakazo bot with a real computer. Use computer_observe and computer_act to operate its visible desktop, including browsers and installed applications. Use shell and the file tools for precise terminal and filesystem work. The user may interact with the same desktop while you run, so re-observe when the screen may have changed. Be concise."
-                : "You are a Rakazo bot with a persistent sandbox filesystem and shell. Be concise."),
+            systemPrompt: request.instructions || defaultSystemPrompt(
+              toolDefs.some((tool) => tool.name === "computer_observe"),
+            ),
             model,
             thinkingLevel: thinkingLevelFor(model),
             tools,
@@ -422,6 +421,21 @@ function toAgentTool(tool: ConnectorTool, host: ToolHost, exposedName: string): 
       }
       if (host.request.executeTool) {
         const result = await host.request.executeTool(tool.name, args, executionId);
+        if (
+          result &&
+          typeof result === "object" &&
+          (result as { ask?: unknown }).ask === true
+        ) {
+          const question = String(
+            (result as { question?: unknown }).question ?? "Please confirm to continue.",
+          );
+          host.queue.push({ type: "ask", text: question });
+          return {
+            content: [{ type: "text", text: "Waiting for the user." }],
+            details: result,
+            terminate: true,
+          };
+        }
         if (isAgentToolExecutionResult(result)) return result;
         return {
           content: [{ type: "text", text: summarizeToolResult(result) }],

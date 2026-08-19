@@ -5,6 +5,11 @@ export const DELEGATION_TOOL_NAMES = new Set([
   "spawn_bot",
   "archive_bot",
   "delete_bot",
+  "todo_write",
+  "create_skill",
+  "reflect",
+  "register_script",
+  "update_instructions",
   "crew.ensure",
   "crew.list",
   "crew.hire",
@@ -25,13 +30,13 @@ export const builtinAgentTools: ConnectorTool[] = [
   {
     name: "computer_observe",
     description:
-      "Capture the current screen of this bot's computer. Returns frame metadata and an image. Observe before coordinate-based actions and whenever another actor may have changed the desktop.",
+      "Last resort: capture the current screen of this bot's computer. Do not use this to search the web, write Markdown, or write or edit code — use web_search, fetch_url, and file tools instead. Observe before coordinate-based GUI actions and whenever another actor may have changed the desktop.",
     inputSchema: { type: "object", properties: {} },
   },
   {
     name: "computer_act",
     description:
-      "Perform up to 24 ordered desktop actions on this bot's computer and return the resulting screen. Batch only predictable actions; stop before an outcome you need to inspect. Action kinds: click, move, down, up, type, key, scroll, wait.",
+      "Last resort: perform up to 24 ordered desktop actions on this bot's computer. Do not use mouse and keyboard to search, write Markdown, or write or edit code. Batch only predictable GUI actions; stop before an outcome you need to inspect. Action kinds: click, move, down, up, type, key, scroll, wait.",
     inputSchema: {
       type: "object",
       properties: {
@@ -364,7 +369,7 @@ export const builtinAgentTools: ConnectorTool[] = [
   {
     name: "create_skill",
     description:
-      "Create or overwrite a skill this bot can use. Default scope is bot (only this bot). Use scope=deployment only when the user explicitly asked for a global skill and they are the deployment owner. name must be a lowercase slug. After creating, the skill is on disk as skills/<name>/SKILL.md and can be invoked with /name on the next turn.",
+      "Create or overwrite a skill this bot can use this turn. Default scope is bot (only this bot). Use scope=deployment only when the user explicitly asked for a global skill and they are the deployment owner. name must be a lowercase slug. After creating, the skill is on disk as skills/<name>/SKILL.md, list_skills sees it immediately, and it can be invoked with /name.",
     inputSchema: {
       type: "object",
       properties: {
@@ -377,6 +382,150 @@ export const builtinAgentTools: ConnectorTool[] = [
         scope: { type: "string", enum: ["bot", "deployment"] },
       },
       required: ["name", "description", "content"],
+    },
+  },
+  {
+    name: "web_search",
+    description:
+      "Search the public web. Prefer this over computer_observe for research. Returns titles, URLs, and snippets.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        count: { type: "number" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "fetch_url",
+    description:
+      "Fetch a public http(s) page as truncated plain text. Local, private, and metadata URLs are rejected.",
+    inputSchema: {
+      type: "object",
+      properties: { url: { type: "string" } },
+      required: ["url"],
+    },
+  },
+  {
+    name: "todo_write",
+    description:
+      "Create or update this run's todo list. Merge by id. Status is pending, done, or blocked. Subagents cannot call this.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        items: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              title: { type: "string" },
+              status: { type: "string", enum: ["pending", "done", "blocked"] },
+            },
+            required: ["id", "title", "status"],
+          },
+        },
+        note: { type: "string" },
+      },
+      required: ["items"],
+    },
+  },
+  {
+    name: "glob_files",
+    description: "List files in this bot's home matching a glob. Cannot escape the workspace.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pattern: { type: "string" },
+        path: { type: "string" },
+      },
+      required: ["pattern"],
+    },
+  },
+  {
+    name: "grep_files",
+    description: "Search file contents in this bot's home. Max 50 hits. Cannot escape the workspace.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pattern: { type: "string" },
+        glob: { type: "string" },
+        path: { type: "string" },
+      },
+      required: ["pattern"],
+    },
+  },
+  {
+    name: "edit_file",
+    description:
+      "Replace exactly one occurrence of old_string with new_string in a UTF-8 file in this bot's home.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        old_string: { type: "string" },
+        new_string: { type: "string" },
+      },
+      required: ["path", "old_string", "new_string"],
+    },
+  },
+  {
+    name: "run_script",
+    description:
+      "Run a .py, .js, or .sh file from this bot's home via the sandbox. Use this instead of computer_act for scripts.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        args: { type: "array", items: { type: "string" } },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "reflect",
+    description:
+      "Write LESSONS.md for this bot after finishing work. Optional skill object creates a bot-scoped skill in the same turn. Subagents cannot call this.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        summary: { type: "string" },
+        lessons: { type: "string" },
+        skill: {
+          type: "object",
+          properties: {
+            name: { type: "string" },
+            description: { type: "string" },
+            content: { type: "string" },
+          },
+        },
+      },
+      required: ["summary"],
+    },
+  },
+  {
+    name: "register_script",
+    description:
+      "Record a home-directory script in TOOLS.md so later turns can run_script it by name. Does not add a new model tool.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        name: { type: "string" },
+        description: { type: "string" },
+      },
+      required: ["path", "name", "description"],
+    },
+  },
+  {
+    name: "update_instructions",
+    description:
+      "Propose a patch to this bot's instructions. Pauses for the user to confirm. Do not call this to change Rakazo source code.",
+    inputSchema: {
+      type: "object",
+      properties: { patch: { type: "string" } },
+      required: ["patch"],
     },
   },
 ];
